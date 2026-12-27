@@ -5,7 +5,8 @@ firmware to a newer build, over the air, one fixture at a time, through
 zigbee2mqtt. It is the script that carried a 49-fixture house through builds
 37, 40, 43 and 44, with the house-specific parts turned into arguments. (Build 48
 went out with another tool, which knows that house's circuits and reads its power
-meters after each fixture; this one now asks for the same fast transfer.)
+meters after each fixture; this one asks for the same fast transfer now, and was tried
+with it on a bench fixture.)
 
 It is **custom-to-custom only**. Converting a stock fixture is a different
 procedure with a rejoin and a permit-join window; see
@@ -100,9 +101,10 @@ with-on-off "level 20 over 2 s" turn-on and requires it to read back ON, which
 is the build 44 fix; on build 43 that command leaves the light dark. Either
 failure stops the run before it touches the rest.
 
-**Expect about five to eight minutes per fixture that runs build 44 or older, and four
-from build 45 on.** The transfer itself is 3 to 6 minutes and 1½ minutes; the rest is the
-tool waiting for a forced interview. That is with `--delay 1`, the default: zigbee2mqtt's
+**Expect about three minutes per fixture from build 45 on** (2 min 42 s on the bench),
+**and four to seven for one that runs build 44 or older.** The transfer itself takes 1½
+minutes, or 3 to 6; the rest is waiting for the fixture to come back and report its new
+build. That is with `--delay 1`, the default: zigbee2mqtt's
 `image_block_response_delay`, the pause between two blocks, sent along with every
 request. At zigbee2mqtt's own 250 ms the same update takes 20 to 60 minutes.
 

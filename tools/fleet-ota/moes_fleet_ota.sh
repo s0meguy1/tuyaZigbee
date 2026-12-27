@@ -94,6 +94,10 @@ confirm(){   # only a forced interview refreshes zigbee2mqtt's cached build id a
   return 1
 }
 
+# zigbee2mqtt's log names a fixture by address in some lines and by friendly name in others.
+lines_about(){ $Z2M_LOGS --since "$1" 2>&1 | grep -aF -e "$DEV" -e "'$FN'" -e "/$FN'"; }
+failures(){ { lines_about 30m | grep -aE "OTA update of '.*' failed"; $Z2M_LOGS --since 30m 2>&1 | grep -a "failed with reason: ABORT"; } | wc -l; }
+
 FAILED=""
 update_one(){
   local DEV="$1" ATTEMPT FN CUR
@@ -104,16 +108,15 @@ update_one(){
     *) log "$DEV is NOT on custom firmware (reports '${CUR:-stock}') - REFUSING; a stock fixture needs the CONVERT image and procedure"; FAILED="$FAILED $DEV"; return 1 ;;
   esac
   FN=$(fname_of "$DEV")
-  local PAT="OTA update of '($DEV|$FN)' failed|failed with reason: ABORT"
   for ATTEMPT in 1 2 3; do
     log "--- $DEV ($FN) : $CUR -> $TARGET (attempt $ATTEMPT) ---"
-    local BASEF; BASEF=$($Z2M_LOGS --since 30m 2>&1 | grep -acE "$PAT" || true)
+    local BASEF; BASEF=$(failures)
     pub "$Z2M_BASE/bridge/request/device/ota_update/update" "{\"id\":\"$DEV\",\"url\":\"$URL\",\"image_block_response_delay\":$DELAY}"
     local START; START=$(date +%s); local DONE=0 GAVEUP=0 LASTPCT=""
     local LASTMOVE; LASTMOVE=$(date +%s)
     while [ $(( $(date +%s) - START )) -lt $PER_DEVICE_TIMEOUT ]; do
       sleep 30
-      local PCT; PCT=$($Z2M_LOGS --since 2m 2>&1 | grep -a "$DEV" | grep -ao '"progress":[0-9.]*' | tail -1)
+      local PCT; PCT=$(lines_about 2m | grep -ao '"progress":[0-9.]*' | tail -1)
       if [ -n "$PCT" ] && [ "$PCT" != "$LASTPCT" ]; then log "  $DEV $PCT"; LASTPCT="$PCT"; LASTMOVE=$(date +%s); fi
       # A transfer can stop advancing with no failure logged; re-sending resumes from the checkpoint.
       IS100=$(awk -v p="${LASTPCT:-0}" 'BEGIN{gsub(/[^0-9.]/,"",p); print (p>=99.9)?1:0}')
@@ -121,10 +124,10 @@ update_one(){
         log "  $DEV no progress for $((STALL_SECS/60)) min (stalled at ${LASTPCT:-?}) - re-sending"; GAVEUP=1; break
       fi
       is_done "$DEV" && { DONE=1; log "$DEV reports $TARGET"; break; }
-      if $Z2M_LOGS --since 3m 2>&1 | grep -aq "Update of '\?$DEV'\? successful\|Update of '\?$FN'\? successful"; then
+      if lines_about 3m | grep -aqE "Update of .* successful"; then
         confirm "$DEV" && { DONE=1; log "$DEV confirmed $TARGET"; break; }
       fi
-      local NOWF; NOWF=$($Z2M_LOGS --since 30m 2>&1 | grep -acE "$PAT" || true)
+      local NOWF; NOWF=$(failures)
       if [ "${NOWF:-0}" -gt "${BASEF:-0}" ]; then log "  $DEV transfer failed/aborted - will retry (resumes from checkpoint)"; GAVEUP=1; break; fi
     done
     [ "$DONE" = "1" ] && { log "$DEV OK"; sleep 20; return 0; }
@@ -229,8 +232,10 @@ for D in $ALL; do
   if [ "$FIRST" = 1 ]; then FIRST=0; gate "$D" || { GATE_STOPPED=1; break; }; fi
 done
 log "=== RUN FINISHED ==="
-for D in $ALL; do log "  $D -> build '$(build_of "$D")' date '$(date_of "$D")'"; done
+OTHER=""
+for D in $ALL; do log "  $D -> build '$(build_of "$D")' date '$(date_of "$D")'"; is_done "$D" || OTHER="$OTHER $D"; done
 if [ "$GATE_STOPPED" = 1 ]; then log "RESULT: stopped at the gate after the first fixture - the rest were NOT updated"
 elif [ "$STOPPED_ON_FAILURES" = 1 ]; then log "RESULT: stopped after $MAX_FAILURES failed fixtures ($FAILED) - the rest were NOT updated"
 elif [ -n "$FAILED" ]; then log "RESULT: finished; FAILED:$FAILED"
+elif [ -n "$OTHER" ]; then log "RESULT: finished, but these do not report $TARGET:$OTHER"
 else log "RESULT: every queued fixture is on $TARGET"; fi

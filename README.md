@@ -351,7 +351,7 @@ fixture that was off.
   | `stock` (the default) | 8 % | 19 % | 31 % | 71 % | 91 % | 95 % | 100 % |
   | `even` | 1 % | 2 % | 3 % | 9 % | 27 % | 54 % | 100 % |
 
-  It is stored like the other settings, which outlast power cuts and updates. Give it to a whole room at once, and
+  It is kept over power cuts and updates. Give it to a whole room at once, and
   convert your automations' levels with it: 51 on `stock` looks like 200 on `even`,
   127 like 242. Light shows look the same on both.
 * **Turning on starts from dark**, whatever brightness is stored; no flash of the
