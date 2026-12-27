@@ -31,7 +31,11 @@
 #include "tl_common.h"
 #include "zcl_include.h"
 #include "tuyaLight.h"
+#include "tuyaLightCtrl.h"
 #include "timestamp.h"
+#if MOES_TS0505B
+#include "moes_nvitems.h"
+#endif
 
 
 /**********************************************************************
@@ -314,6 +318,7 @@ zcl_levelAttr_t g_zcl_levelAttrs =
 {
 	.curLevel				= 0xFE,
 	.remainingTime			= 0,
+	.onOffTransitionTime	= 0,
 	.startUpCurrentLevel 	= ZCL_START_UP_CURRENT_LEVEL_TO_PREVIOUS,
 };
 
@@ -321,6 +326,7 @@ const zclAttrInfo_t level_attrTbl[] =
 {
 	{ ZCL_ATTRID_LEVEL_CURRENT_LEVEL,  			ZCL_DATA_TYPE_UINT8,   ACCESS_CONTROL_READ | ACCESS_CONTROL_REPORTABLE, (u8*)&g_zcl_levelAttrs.curLevel },
 	{ ZCL_ATTRID_LEVEL_REMAINING_TIME, 			ZCL_DATA_TYPE_UINT16,  ACCESS_CONTROL_READ,  							(u8*)&g_zcl_levelAttrs.remainingTime },
+	{ ZCL_ATTRID_LEVEL_ON_OFF_TRANSITION_TIME,  ZCL_DATA_TYPE_UINT16,  ACCESS_CONTROL_READ | ACCESS_CONTROL_WRITE,  	(u8*)&g_zcl_levelAttrs.onOffTransitionTime },
 	{ ZCL_ATTRID_LEVEL_START_UP_CURRENT_LEVEL,  ZCL_DATA_TYPE_UINT8,   ACCESS_CONTROL_READ | ACCESS_CONTROL_WRITE,  	(u8*)&g_zcl_levelAttrs.startUpCurrentLevel },
 
 	{ ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, 		ZCL_DATA_TYPE_UINT16,  ACCESS_CONTROL_READ,  							(u8*)&zcl_attr_global_clusterRevision},
@@ -431,9 +437,9 @@ u8 TUYALIGHT_CB_CLUSTER_NUM = (sizeof(g_tuyaLightClusterList)/sizeof(g_tuyaLight
 
 /* Clusters registered outside g_tuyaLightClusterList, all of them *after* it
  * in user_app_init(): green power on GREEN_POWER_ENDPOINT (gp_init), OTA on
- * our endpoint (ota_init), and WWAH when enabled (wwah_init). Touchlink is
- * advertised in the simple descriptor but zcl_touchlink_register() is never
- * called, so it costs no slot. */
+ * our endpoint (ota_init), and WWAH when enabled (wwah_init). Touchlink comes
+ * last, and only in a lamp that starts without a network (bdb_init()): it finds
+ * the one slot that is left. */
 #define TUYALIGHT_EXTRA_CLUSTER_NUM		( (ZCL_GP_SUPPORT   ? 1 : 0) \
 										+ (ZCL_OTA_SUPPORT  ? 1 : 0) \
 										+ (ZCL_WWAH_SUPPORT ? 1 : 0) )
@@ -445,8 +451,9 @@ u8 TUYALIGHT_CB_CLUSTER_NUM = (sizeof(g_tuyaLightClusterList)/sizeof(g_tuyaLight
  * registered near the end of the sequence it is one of the first to be lost.
  * A light with no OTA cluster is a light that comes out of the ceiling.
  *
- * Currently 8 + 2 = 10 of 11. Exactly one slot spare: if you add a cluster,
- * raise ZCL_CLUSTER_NUM_MAX in light/stack_cfg.h in the same commit.
+ * Currently 8 + 2 = 10 of 11, and touchlink takes the last one in a lamp without
+ * a network: if you add a cluster, raise ZCL_CLUSTER_NUM_MAX in light/stack_cfg.h
+ * in the same commit.
  *
  * Negative-array-size idiom rather than _Static_assert: the tc32 toolchain
  * predates C11. A failure here reads as
@@ -553,17 +560,25 @@ nv_sts_t zcl_levelAttr_save(void)
 #if NV_ENABLE
 	zcl_nv_level_t zcl_nv_level;
 
+	u8 level = g_zcl_levelAttrs.curLevel;
+
+	/* Level 1 in a lamp that is off is what the fades of build 44 left behind,
+	 * and is not believed (see restore). One that is meant is stored as 2. */
+	if((level == ZCL_LEVEL_ATTR_MIN_LEVEL) && !g_zcl_onOffAttrs.onOff){
+		level = ZCL_LEVEL_ATTR_MIN_LEVEL + 1;
+	}
+
 	st = nv_flashReadNew(1, NV_MODULE_ZCL,  NV_ITEM_ZCL_LEVEL, sizeof(zcl_nv_level_t), (u8*)&zcl_nv_level);
 
 	if(st == NV_SUCC){
-		if((zcl_nv_level.curLevel != g_zcl_levelAttrs.curLevel) || (zcl_nv_level.startUpCurLevel != g_zcl_levelAttrs.startUpCurrentLevel)){
-			zcl_nv_level.curLevel = g_zcl_levelAttrs.curLevel;
+		if((zcl_nv_level.curLevel != level) || (zcl_nv_level.startUpCurLevel != g_zcl_levelAttrs.startUpCurrentLevel)){
+			zcl_nv_level.curLevel = level;
 			zcl_nv_level.startUpCurLevel = g_zcl_levelAttrs.startUpCurrentLevel;
 
 			st = nv_flashWriteNew(1, NV_MODULE_ZCL, NV_ITEM_ZCL_LEVEL, sizeof(zcl_nv_level_t), (u8*)&zcl_nv_level);
 		}
 	}else if(st == NV_ITEM_NOT_FOUND){
-		zcl_nv_level.curLevel = g_zcl_levelAttrs.curLevel;
+		zcl_nv_level.curLevel = level;
 		zcl_nv_level.startUpCurLevel = g_zcl_levelAttrs.startUpCurrentLevel;
 
 		st = nv_flashWriteNew(1, NV_MODULE_ZCL, NV_ITEM_ZCL_LEVEL, sizeof(zcl_nv_level_t), (u8*)&zcl_nv_level);
@@ -598,7 +613,25 @@ nv_sts_t zcl_levelAttr_restore(void)
 	if(st == NV_SUCC){
 		g_zcl_levelAttrs.curLevel = zcl_nv_level.curLevel;
 		g_zcl_levelAttrs.startUpCurrentLevel = zcl_nv_level.startUpCurLevel;
+
+		/* This is what the next plain On comes back to. Up to build 44 a fade
+		 * to off left 0 or 1 here, which says nothing about the brightness the
+		 * lamp had: take full, the standard's answer for an unknown level. */
+		if((g_zcl_levelAttrs.curLevel < ZCL_LEVEL_ATTR_MIN_LEVEL) ||
+		   ((g_zcl_levelAttrs.curLevel == ZCL_LEVEL_ATTR_MIN_LEVEL) && !g_zcl_onOffAttrs.onOff)){
+			g_zcl_levelAttrs.curLevel = ZCL_LEVEL_ATTR_MAX_LEVEL;
+		}
 	}
+
+#if MOES_TS0505B
+	if(moes_nvReadExact(MOES_NV_ITEM_ONOFF_FADE, sizeof(u16), &g_zcl_levelAttrs.onOffTransitionTime) != NV_SUCC){
+		g_zcl_levelAttrs.onOffTransitionTime = 0;
+	}
+	if(moes_nvReadByteExact(MOES_NV_ITEM_CURVE, &g_moesCurve) != NV_SUCC){
+		g_moesCurve = MOES_CURVE_DEFAULT;
+	}
+	light_curveSet(g_moesCurve);
+#endif
 #else
 	st = NV_ENABLE_PROTECT_ERROR;
 #endif
@@ -662,6 +695,19 @@ nv_sts_t zcl_colorCtrlAttr_save(void)
 		st = nv_flashWriteNew(1, NV_MODULE_ZCL, NV_ITEM_ZCL_COLOR_CTRL, sizeof(zcl_nv_colorCtrl_t), (u8*)&zcl_nv_colorCtrl);
 	}
 
+#if (MOES_TS0505B && COLOR_RGB_SUPPORT && COLOR_CCT_SUPPORT)
+	{
+		/* No record means colour temperature, which is what most lamps never leave. */
+		u8 mode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
+
+		(void)moes_nvReadByteExact(MOES_NV_ITEM_COLOR_MODE, &mode);
+		if(mode != g_zcl_colorCtrlAttrs.colorMode){
+			mode = g_zcl_colorCtrlAttrs.colorMode;
+			nv_flashWriteNew(1, NV_MODULE_APP, MOES_NV_ITEM_COLOR_MODE, 1, &mode);
+		}
+	}
+#endif
+
 #else
 	st = NV_ENABLE_PROTECT_ERROR;
 #endif
@@ -699,6 +745,21 @@ nv_sts_t zcl_colorCtrlAttr_restore(void)
 	if(st == NV_SUCC){
 		g_zcl_colorCtrlAttrs.colorTemperatureMireds = zcl_nv_colorCtrl.colorTemperatureMireds;
 		g_zcl_colorCtrlAttrs.startUpColorTemperatureMireds = zcl_nv_colorCtrl.startUpColorTemperatureMireds;
+	}
+#endif
+
+#if (MOES_TS0505B && COLOR_RGB_SUPPORT && COLOR_CCT_SUPPORT)
+	{
+		u8 mode;
+
+		/* Hue and saturation are restored above. CurrentX and CurrentY are not
+		 * kept, so a lamp set by x and y comes back in hue/saturation mode,
+		 * showing the same colour. */
+		if((moes_nvReadByteExact(MOES_NV_ITEM_COLOR_MODE, &mode) == NV_SUCC) &&
+		   (mode != ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS)){
+			g_zcl_colorCtrlAttrs.colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
+			g_zcl_colorCtrlAttrs.enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
+		}
 	}
 #endif
 

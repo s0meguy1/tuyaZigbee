@@ -35,6 +35,8 @@
 #include "ota.h"
 #include "tuyaLight.h"
 #include "tuyaLightCtrl.h"
+#include "moes_bootmark.h"
+#include "moes_health.h"
 #include "moes_rescue.h"
 #include "moes_liveness.h"
 
@@ -172,6 +174,7 @@ void zbdemo_bdbInitCb(u8 status, u8 joinedNetwork){
 			/* Already on a network at boot: start the "stayed joined long
 			 * enough to be healthy" clock now. */
 			moes_rescueStableTimerStart();
+			moes_healthOnNetwork();
 
 			/* The Build 19 BDB-success arm above already covers this rejoin
 			 * boot as well as factory-new commissioning. */
@@ -238,6 +241,10 @@ void zbdemo_bdbCommissioningCb(u8 status, void *arg){
 #if MOES_TS0505B
 			/* On the network: arm the liveness monitor. */
 			moes_livenessJoined();
+			moes_healthJoined();
+			/* From now on nobody takes this lamp over by touchlink, as after any start
+			 * that finds a network (user_init()): it drops their first message. */
+			touchlink_lqiThresholdSet(0xFF);
 
 			if(s_firstJoin){
 				/* The stack deliberately skips the announce on a factory-new
@@ -256,11 +263,11 @@ void zbdemo_bdbCommissioningCb(u8 status, void *arg){
 			 * storm-counted recently without losing a single function. */
 #endif
 #if MOES_TS0505B
-			light_blink_start(moes_rescueActive() ? 5 : 2,
+			light_blink_request(moes_rescueActive() ? 5 : 2,
 							  moes_rescueActive() ? 150 : 200,
 							  moes_rescueActive() ? 150 : 200);
 #else
-			light_blink_start(2, 200, 200);
+			light_blink_request(2, 200, 200);
 #endif
 
 #ifdef ZCL_OTA
@@ -352,11 +359,12 @@ void tuyaLight_otaProcessMsgHandler(u8 evt, u8 status)
 	}else if(evt == OTA_EVT_COMPLETE){
 		if(status == ZCL_STA_SUCCESS){
 #if MOES_TS0505B
-			/* mark the reboot so the 3-power-cycle reset counter stays quiet */
+			/* mark the reboot so the power-cycle reset counter stays quiet */
 			{
 				extern void moes_resetSkipNextBoot(void);
 				moes_resetSkipNextBoot();
 			}
+			moes_bootMarkSet(MOES_RESTART_UPDATE);
 #endif
 #if defined(MOES_NOBOOT_MIGRATION)
 			/* future: install the staged image into the 0x40000 bank and
@@ -368,6 +376,9 @@ void tuyaLight_otaProcessMsgHandler(u8 evt, u8 status)
 			}
 #endif
 			ota_mcuReboot();
+#if MOES_TS0505B
+			moes_bootMarkSet(MOES_RESTART_POWER);	/* it did not restart after all */
+#endif
 		}else{
 			ota_queryStart(OTA_PERIODIC_QUERY_INTERVAL);
 		}
@@ -378,7 +389,7 @@ void tuyaLight_otaProcessMsgHandler(u8 evt, u8 status)
 s32 tuyaLight_softReset(void *arg){
 #if MOES_TS0505B
 	/* MOES_EDITING_GUIDE S4.5: every *deliberate* reboot must mark itself so
-	 * the 3-power-cycle gesture never mistakes it for a user power cycle.
+	 * the power-cycle gesture never mistakes it for a user power cycle.
 	 * This one (a network leave) was missing the mark, so a leave burned one
 	 * count and left it in NV. */
 	{
@@ -403,7 +414,12 @@ s32 tuyaLight_softReset(void *arg){
 void tuyaLight_leaveCnfHandler(nlme_leave_cnf_t *pLeaveCnf)
 {
     if(pLeaveCnf->status == SUCCESS){
-    	light_blink_start(3, 200, 200);
+#if MOES_TS0505B
+    	if(!moes_bootMarkIsSet()){
+    		moes_bootMarkSet(MOES_RESTART_LEAVE);	/* it was not the gesture, so the network asked for it */
+    	}
+#endif
+    	light_blink_request(3, 200, 200);
 
     	//waiting blink over
     	TL_ZB_TIMER_SCHEDULE(tuyaLight_softReset, NULL, 2 * 1000);

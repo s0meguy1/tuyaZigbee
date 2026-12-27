@@ -25,6 +25,8 @@
 #                      turnon  - fade the fixture off, then a raw with-on-off turn-on to level 20
 #                                over 2 s must leave it ON (the build 44 fix); implies report
 #                      none    - no gate (default: report)
+#   --delay MS       zigbee2mqtt's pause between two blocks (default 1). Its own default of 250 makes
+#                    an update ten times slower; 0 means "your default" to it, not "none"
 #   --max-failures N stop after N fixtures fail 3 attempts each (default 3)
 #   --dry-run        print the queue and exit
 #
@@ -35,7 +37,7 @@
 #   LOG                  log file, default ./fleet-ota-<build>.log
 set -u
 
-URL=""; TARGET=""; TARGET_DATE=""; EXPECTED_SHA=""; ONLY=""; EXCLUDE=""; GATE="report"; MAX_FAILURES=3; DRY=0
+URL=""; TARGET=""; TARGET_DATE=""; EXPECTED_SHA=""; ONLY=""; EXCLUDE=""; GATE="report"; DELAY=1; MAX_FAILURES=3; DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --url) URL="$2"; shift 2 ;;
@@ -45,13 +47,15 @@ while [ $# -gt 0 ]; do
     --only) ONLY="$2"; shift 2 ;;
     --exclude) EXCLUDE="$2"; shift 2 ;;
     --gate) GATE="$2"; shift 2 ;;
+    --delay) DELAY="$2"; shift 2 ;;
     --max-failures) MAX_FAILURES="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$URL" ] && [ -n "$TARGET" ] && [ -n "$TARGET_DATE" ] || { echo "need --url, --build and --date (see --help)" >&2; exit 2; }
+case "$DELAY" in ''|*[!0-9]*) echo "--delay takes a number of milliseconds" >&2; exit 2 ;; esac
 case "$(basename "$URL")" in
   1141-*|*CONVERT*) echo "refusing: that looks like a CONVERT (stock-to-custom) image. This tool is custom-to-custom only; a conversion needs the procedure in docs/moes_ts0505b_conversion.md and a permit-join window." >&2; exit 2 ;;
 esac
@@ -61,7 +65,7 @@ MQTT_SUB="${MQTT_SUB:-docker exec mosquitto mosquitto_sub -h localhost}"
 Z2M_LOGS="${Z2M_LOGS:-docker logs zigbee2mqtt}"
 Z2M_BASE="${Z2M_BASE:-zigbee2mqtt}"
 LOG="${LOG:-./fleet-ota-$TARGET.log}"
-PER_DEVICE_TIMEOUT=$((60*60))   # one transfer takes 20-40 min at zigbee2mqtt's default block delay
+PER_DEVICE_TIMEOUT=$((60*60))   # one transfer takes 1.5 to 6 min with --delay 1, 20-60 min with --delay 250
 STALL_SECS=$((6*60))            # no progress for this long = stalled; re-send resumes from the checkpoint
 
 log(){ echo "$(date '+%H:%M:%S') [fleet-ota] $*" | tee -a "$LOG"; }
@@ -104,7 +108,7 @@ update_one(){
   for ATTEMPT in 1 2 3; do
     log "--- $DEV ($FN) : $CUR -> $TARGET (attempt $ATTEMPT) ---"
     local BASEF; BASEF=$($Z2M_LOGS --since 30m 2>&1 | grep -acE "$PAT" || true)
-    pub "$Z2M_BASE/bridge/request/device/ota_update/update" "{\"id\":\"$DEV\",\"url\":\"$URL\"}"
+    pub "$Z2M_BASE/bridge/request/device/ota_update/update" "{\"id\":\"$DEV\",\"url\":\"$URL\",\"image_block_response_delay\":$DELAY}"
     local START; START=$(date +%s); local DONE=0 GAVEUP=0 LASTPCT=""
     local LASTMOVE; LASTMOVE=$(date +%s)
     while [ $(( $(date +%s) - START )) -lt $PER_DEVICE_TIMEOUT ]; do

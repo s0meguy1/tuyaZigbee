@@ -34,6 +34,11 @@
 #include "ota.h"
 #include "tuyaLight.h"
 #include "tuyaLightCtrl.h"
+#if MOES_TS0505B
+#include "moes_nvitems.h"
+#include "zcl_tuyaMfg.h"
+#include "light_effects.h"
+#endif
 
 /**********************************************************************
  * LOCAL CONSTANTS
@@ -103,6 +108,10 @@ void tuyaLight_zclProcessIncomingMsg(zclIncoming_t *pInHdlrMsg)
 #endif
 #ifdef ZCL_WRITE
 		case ZCL_CMD_WRITE:
+#if MOES_TS0505B
+		case ZCL_CMD_WRITE_UNDIVIDED:	/* zigbee2mqtt sends neither, but they change the settings as well */
+		case ZCL_CMD_WRITE_NO_RSP:
+#endif
 			tuyaLight_zclWriteReqCmd(pInHdlrMsg->msg->indInfo.cluster_id, pInHdlrMsg->attrCmd);
 			break;
 		case ZCL_CMD_WRITE_RSP:
@@ -167,6 +176,50 @@ static void tuyaLight_zclWriteReqCmd(u16 clusterId, zclWriteCmd_t *pWriteReqCmd)
 			}
 		}
 	}
+#if MOES_TS0505B
+	if(clusterId == ZCL_CLUSTER_TUYA_EFFECT){
+		for(u8 i = 0; i < numAttr; i++){
+			if(attr[i].attrID == ZCL_ATTRID_TUYA_CURVE){
+				bool was = light_even();
+
+				light_curveSet(g_moesCurve);
+				if(was != light_even()){
+					nv_flashWriteNew(1, NV_MODULE_APP, MOES_NV_ITEM_CURVE, 1, &g_moesCurve);
+					if(!lightFx_active()){		/* also in a step of a show that shows nothing */
+						light_adjust();
+					}
+				}
+			}
+		}
+	}
+#endif
+	/* Build 45: these start-up settings were kept in RAM only, until some later
+	 * change of brightness or colour happened to save them too. */
+#ifdef ZCL_LEVEL_CTRL
+	if(clusterId == ZCL_CLUSTER_GEN_LEVEL_CONTROL){
+		for(u8 i = 0; i < numAttr; i++){
+			if(attr[i].attrID == ZCL_ATTRID_LEVEL_START_UP_CURRENT_LEVEL){
+				zcl_levelAttr_save();
+			}
+#if MOES_TS0505B
+			if(attr[i].attrID == ZCL_ATTRID_LEVEL_ON_OFF_TRANSITION_TIME){
+				zcl_levelAttr_t *pLevel = zcl_levelAttrGet();
+				nv_flashWriteNew(1, NV_MODULE_APP, MOES_NV_ITEM_ONOFF_FADE,
+								 sizeof(pLevel->onOffTransitionTime), (u8 *)&pLevel->onOffTransitionTime);
+			}
+#endif
+		}
+	}
+#endif
+#ifdef ZCL_LIGHT_COLOR_CONTROL
+	if(clusterId == ZCL_CLUSTER_LIGHTING_COLOR_CONTROL){
+		for(u8 i = 0; i < numAttr; i++){
+			if(attr[i].attrID == ZCL_ATTRID_START_UP_COLOR_TEMPERATURE_MIREDS){
+				zcl_colorCtrlAttr_save();
+			}
+		}
+	}
+#endif
 }
 
 /*********************************************************************
@@ -321,8 +374,10 @@ void tuyaLight_zclIdentifyCmdHandler(u8 endpoint, u16 srcAddr, u16 identifyTime)
 		tuyaLight_zclIdentifyTimerStop();
 		light_blink_stop();
 	}else{
+		/* One blink a second. The count is a byte and the time is not: beyond
+		 * it, blink until the identify timer stops it. */
+		light_blink_request((identifyTime > 0xFF) ? 0xFF : (u8)identifyTime, 500, 500);
 		if(!identifyTimerEvt){
-			light_blink_start(identifyTime, 500, 500);
 			identifyTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_zclIdentifyTimerCb, NULL, 1000);
 		}
 	}
@@ -344,19 +399,19 @@ static void tuyaLight_zcltriggerCmdHandler(zcl_triggerEffect_t *pTriggerEffect)
 
 	switch(effectId){
 		case IDENTIFY_EFFECT_BLINK:
-			light_blink_start(1, 500, 500);
+			light_blink_request(1, 500, 500);
 			break;
 		case IDENTIFY_EFFECT_BREATHE:
-			light_blink_start(15, 300, 700);
+			light_blink_request(15, 300, 700);
 			break;
 		case IDENTIFY_EFFECT_OKAY:
-			light_blink_start(2, 250, 250);
+			light_blink_request(2, 250, 250);
 			break;
 		case IDENTIFY_EFFECT_CHANNEL_CHANGE:
-			light_blink_start(1, 500, 7500);
+			light_blink_request(1, 500, 7500);
 			break;
 		case IDENTIFY_EFFECT_FINISH_EFFECT:
-			light_blink_start(1, 300, 700);
+			light_blink_request(1, 300, 700);
 			break;
 		case IDENTIFY_EFFECT_STOP_EFFECT:
 			light_blink_stop();

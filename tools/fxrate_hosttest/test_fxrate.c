@@ -218,25 +218,110 @@ int main(void)
 		}
 	}
 
-	printf("=== level fade is linear, monotonic and lands exactly (build 36) ===\n");
+	printf("=== a fade is linear, monotonic and lands exactly ===\n");
 	{
-		int mono = 1;
-		unsigned int e;
-		unsigned char prevL = moes_fxFadeLevel(0, 254, 0, 3000u);
-		check("start of a fade is the origin", prevL == 0);
-		check("end of a fade is the target", moes_fxFadeLevel(0, 254, 3000u, 3000u) == 254);
-		check("past the end stays on the target", moes_fxFadeLevel(0, 254, 9000u, 3000u) == 254);
-		check("half way is half", moes_fxFadeLevel(0, 254, 1500u, 3000u) == 127);
-		check("a fade of 0 ms is a cut", moes_fxFadeLevel(0, 254, 0, 0) == 254);
-		check("fading down works", moes_fxFadeLevel(254, 0, 1500u, 3000u) == 127);
-		check("fade down ends at the target", moes_fxFadeLevel(254, 0, 3000u, 3000u) == 0);
-		check("the maximum fade length does not overflow", moes_fxFadeLevel(0, 254, 65534u, 65535u) == 254);
+		int mono = 1, steps = 0;
+		unsigned int e, was = moes_fxFade(0, 65280, 0, 3000u);
+		check("start of a fade is the origin", was == 0);
+		check("end of a fade is the target", moes_fxFade(0, 65024, 3000u, 3000u) == 65024);
+		check("past the end stays on the target", moes_fxFade(0, 65024, 9000u, 3000u) == 65024);
+		check("half way is half", moes_fxFade(0, 65024, 1500u, 3000u) == 32512);
+		check("a fade of 0 ms is a cut", moes_fxFade(0, 65024, 0, 0) == 65024);
+		check("fading down works", moes_fxFade(65024, 0, 1500u, 3000u) == 32512);
+		check("fade down ends at the target", moes_fxFade(65024, 0, 3000u, 3000u) == 0);
+		check("the longest and widest fade does not overflow", moes_fxFade(0, 65280, 65534u, 65535u) == 65279u);
 		for(e = MOES_FX_TICK_MS; e <= 3000u; e += MOES_FX_TICK_MS){
-			unsigned char L = moes_fxFadeLevel(0, 254, e, 3000u);
-			if(L < prevL){ mono = 0; }
-			prevL = L;
+			unsigned int L = moes_fxFade(0, 65280, e, 3000u);
+			if(L < was){ mono = 0; }
+			steps += (L != was);
+			was = L;
 		}
 		check("a fade never steps backwards at the tick rate", mono);
+		check("and moves in every single tick (build 45)", steps == 150);
+	}
+
+	printf("=== a fade round the hue circle takes the short way (build 45) ===\n");
+	{
+		const unsigned int turn = 65024;
+		unsigned int from, to, bad = 0;
+		check("up", moes_fxFadeTurn(1000, 11000, turn, 500, 1000) == 6000);
+		check("down", moes_fxFadeTurn(11000, 1000, turn, 500, 1000) == 6000);
+		check("up across the seam", moes_fxFadeTurn(60024, 5000, turn, 500, 1000) == 0);
+		check("down across the seam", moes_fxFadeTurn(5000, 60024, turn, 500, 1000) == 0);
+		check("it starts at the start", moes_fxFadeTurn(5000, 60024, turn, 0, 1000) == 5000);
+		check("and lands exactly", moes_fxFadeTurn(5000, 60024, turn, 1000, 1000) == 60024);
+		for(from = 0; from < turn; from += 1016){
+			for(to = 0; to < turn; to += 1016){
+				unsigned int half = moes_fxFadeTurn(from, to, turn, 1, 2);
+				unsigned int d = (to + turn - from) % turn, go = (half + turn - from) % turn;
+				if(d > turn / 2){ d = turn - d; go = (turn - go) % turn; }
+				bad += (go != d / 2) || half >= turn;
+			}
+		}
+		check("half way is half the short way, from anywhere to anywhere", bad == 0);
+	}
+
+	printf("=== shares and the hump of a pulse (build 45) ===\n");
+	{
+		unsigned int i, last = 0, biggest = 0, bad = 0;
+		check("half of a short period", moes_fxShare(2000, 4000, 65535) == 32767);
+		check("half of a long one, within a thousandth", moes_fxShare(250000, 500000, 65535) - 32700u < 100u);
+		check("the last ms of the longest stays below full", moes_fxShare(499999, 500000, 65535) <= 65535u);
+		check("no period, no share", moes_fxShare(0, 0, 65535) == 0);
+		check("a hump starts dark, peaks at full, ends dark",
+			  moes_fxHump(0) == 0 && moes_fxHump(16384) == 65280 && moes_fxHump(32768) == 0);
+		for(i = 0; i < 65536u; i += 33u){       /* one tick of a 40 s pulse */
+			unsigned int h = moes_fxHump(i);
+			unsigned int step = (h > last) ? h - last : last - h;
+			if(i && step > biggest){ biggest = step; }
+			bad += (h > 65280u);
+			last = h;
+		}
+		check("never above full", bad == 0);
+		check("a slow pulse moves by less than one level per tick", biggest < 256u);
+	}
+
+	printf("=== draws: every lamp comes to the same answer (build 45) ===\n");
+	{
+		/* The house's two zones: the porch, one lamp; kitchen and foyer, one or two. */
+		unsigned int seed, lamp, draw, wrong = 0, twice = 0, both = 0, never = 0;
+		unsigned int hits[19] = {0};
+		for(seed = 1; seed <= 2000u; seed++){
+			unsigned int was = 0, got[19] = {0};
+			for(draw = 0; draw < 10u; draw++){
+				unsigned int now = 0, porch = 0, rest = 0;
+				for(lamp = 0; lamp < 19u; lamp++){
+					int on = moes_fxDrawPicked(seed * 7919u, (unsigned char)draw, 0, 5, 1, 1, (unsigned char)lamp) ||
+							 moes_fxDrawPicked(seed * 7919u, (unsigned char)draw, 6, 18, 1, 2, (unsigned char)lamp);
+					if(on){
+						now |= 1u << lamp;
+						got[lamp]++;
+						hits[lamp]++;
+						if(lamp < 6u){ porch++; }else{ rest++; }
+					}
+				}
+				wrong += (porch != 1u) || rest < 1u || rest > 2u;
+				both += (rest == 2u);
+				twice += (now & was) != 0;
+				was = now;
+			}
+			for(lamp = 0; lamp < 6u; lamp++){ never += (got[lamp] == 0); }
+		}
+		check("always exactly one porch lamp, and one or two of the others", wrong == 0);
+		check("nobody twice in a row", twice == 0);
+		check("every porch lamp has its turn in ten draws", never == 0);
+		printf("  two at a time in %u%% of the draws\n", both / 200u);
+		check("one or two, about as often", both > 9000u && both < 11000u);
+		for(lamp = 0; lamp < 19u; lamp++){
+			unsigned int fair = (lamp < 6u) ? 20000u / 6u : 30000u / 13u;
+			if(hits[lamp] < fair * 9u / 10u || hits[lamp] > fair * 11u / 10u){
+				printf("  lamp %u: %u times, %u would be fair\n", lamp, hits[lamp], fair);
+				check("every lamp gets its share", 0);
+			}
+		}
+		check("a lamp outside the range is never picked", !moes_fxDrawPicked(1, 0, 6, 18, 13, 13, 5) && !moes_fxDrawPicked(1, 0, 6, 18, 13, 13, 255));
+		check("all of them can be picked", moes_fxDrawPicked(1, 0, 6, 18, 13, 13, 6) && moes_fxDrawPicked(1, 9, 6, 18, 13, 13, 18));
+		check("a nonsense range picks nobody", !moes_fxDrawPicked(1, 0, 6, 5, 1, 1, 6) && !moes_fxDrawPicked(1, 0, 6, 18, 0, 0, 6));
 	}
 
 	printf("=== burst flash is a spark, not a blink, and is renderable ===\n");

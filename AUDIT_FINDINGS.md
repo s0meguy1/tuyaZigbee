@@ -460,9 +460,10 @@ Counted, then confirmed by making the static assert fail at 9 and pass at 10:
 | 10 | OTA | 1 | `ota_init()` |
 
 WWAH is **not** registered (`ZCL_WWAH_SUPPORT 0`, and `ZCL_WWAH` is confirmed
-undefined by preprocessing). Touchlink is advertised in the simple descriptor
-but `zcl_touchlink_register()` is **never called anywhere in the tree**, so it
-costs no slot. **No overflow. OTA is registered.**
+undefined by preprocessing). Touchlink is registered by the network library
+(`bdb_init()`), last of all and only in a lamp that starts without a network: it
+takes slot 11 of 11. (This said "never registered" until build 48.)
+**No overflow. OTA is registered.**
 
 ### Reporting table capacity — no crash path
 

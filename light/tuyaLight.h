@@ -119,7 +119,8 @@ typedef struct{
  */
 typedef struct{
 	u16	remainingTime;
-	u8	curLevel;
+	u16	onOffTransitionTime;	/* deciseconds a plain On, Off or Toggle fades, 0 = at once */
+	u8	curLevel;				/* while the lamp is off: the brightness of its next plain On */
 	u8	startUpCurrentLevel;
 }zcl_levelAttr_t;
 
@@ -232,6 +233,7 @@ void tuyaLight_otaProcessMsgHandler(u8 evt, u8 status);
 bool tuyaLight_nwkUpdateIndicateHandler(nwkCmd_nwkUpdate_t *pNwkUpdate);
 
 void tuyaLight_onoff(u8 cmd);
+void tuyaLight_onoffByLevel(u8 cmd);
 
 void zcl_tuyaLightAttrsInit(void);
 nv_sts_t zcl_onOffAttr_save(void);

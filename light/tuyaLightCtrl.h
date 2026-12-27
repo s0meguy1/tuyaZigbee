@@ -54,58 +54,102 @@
  */
 void hwLight_init(void);
 void hwLight_onOffUpdate(u8 onOff);
+
+/* The lamp's own light: hue and saturation in 8.8 (moes_color.h), or a colour
+ * temperature. Both draw at the live level (tuyaLight_levelWiden) and mix in
+ * what is left of a crossfade. */
 void hwLight_levelUpdate(u8 level);
 void hwLight_colorUpdate_colorTemperature(u16 colorTemperatureMireds, u8 level);
-void hwLight_colorUpdate_HSV2RGB(u8 hue, u8 saturation, u8 level);
+void hwLight_colorUpdate_hueSat256(u16 hue256, u16 sat256, u8 level);
 
-/* integer HSV -> RGB, 0..255 per channel */
-void hsvToRGB(u8 hue, u8 saturation, u8 level, u8 *R, u8 *G, u8 *B);
+/* A colour the lamp cannot turn or slide to (white LEDs to coloured ones and
+ * back, any x/y point) is crossfaded. light_mixStart() remembers what the LEDs
+ * show now, a show's picture included; light_mixShare() says how much of the
+ * way back to it is left, and is called before every drawing. */
+void light_mixStart(void);
+void light_mixShare(u16 left, u16 total);
 
-/* CIE xy -> HSV, so an XY colour command can drive the HSV output path. */
-void xyToHueSat(u16 x, u16 y, u8 *hue, u8 *saturation);
-/* the single 5-channel output point: gamma + white-balance trim + active
- * level are applied here, for both ZCL control and the effect engine.
+/* Build 48. How much light a brightness stands for. Belongs to the lamp and is
+ * kept in flash; a show's own levels always mean the stock curve.
  *
- * moes_outSet() is the u8 form every existing caller uses; moes_outSet256()
- * is the same thing in the wide 8.8 domain, which is what a transition needs
- * so it does not throw away 99% of the PWM resolution on the way out. */
+ *   STOCK   as the original lamps: a quarter of the scale gives three quarters
+ *           of the light, level 1 a fifteenth
+ *   EVEN    equal steps look equal, from a night light to full (moes_dim.c),
+ *           and a white keeps its tint when it is dimmed
+ */
+enum{ MOES_CURVE_STOCK, MOES_CURVE_EVEN };
+#ifndef MOES_CURVE_DEFAULT
+#define MOES_CURVE_DEFAULT				MOES_CURVE_STOCK	/* of a lamp nobody has set */
+#endif
+extern u8 g_moesCurve;			/* the attribute; what the lamp goes by is light_even() */
+void light_curveSet(u8 curve);
+bool light_even(void);
+
+/* The level of the stock curve that gives the light this lamp has at a level by
+ * itself, both in 8.8. For shows that follow it. `white`: drawn with the white LEDs. */
+u16 light_stockOf256(u16 level256, bool white);
+
+/* The five LED channels: red, green, blue, cool white, warm white.
+ *
+ * A drive is what a channel runs at, 0..MOES_DIM_MAX256, with the brightness
+ * curve in it. Make a set with moes_driveColour() (one colour, 8.8, as bright as
+ * it gets), moes_driveRgb() (the same from the coloured LEDs alone),
+ * moes_driveWhite() (a colour temperature) or moes_driveMix() (five levels,
+ * 0..255) and hand it to moes_outDrive(), the only function that writes the LEDs.
+ * moes_outSet() does both for five levels. */
+#define MOES_CHANNELS					5
+void moes_driveWhite(u16 drive[MOES_CHANNELS], u16 mireds, u16 level256);
+void moes_driveColour(u16 drive[MOES_CHANNELS], u16 hue256, u16 sat256, u16 level256);
+void moes_driveRgb(u16 drive[MOES_CHANNELS], u16 hue256, u16 sat256, u16 level256);
+void moes_driveMix(u16 drive[MOES_CHANNELS], u8 r, u8 g, u8 b, u8 cw, u8 ww);
+void moes_outDrive(const u16 drive[MOES_CHANNELS]);
 void moes_outSet(u8 r, u8 g, u8 b, u8 cw, u8 ww);
-void moes_outSet256(u16 r, u16 g, u16 b, u16 cw, u16 ww);
+
 void temperatureToCW256(u16 temperatureMireds, u16 level256, u16 *C256, u16 *W256);
 void pwmSetDuty(u8 ch, u16 dutycycle);
 
 /* Build 38. The live level in 8.8, for the render path.
  *
- * `level` is the u8 the caller is about to render. If the level module's 8.8
- * accumulator rounds to that same level it is returned, giving the render path
- * the sub-level precision a transition carries; otherwise the accumulator is
- * stale - something wrote curLevel directly, as scene recall, the Tuya
- * datapoints and the effect-stop path all do - and the plain attribute is
- * returned instead. Defined in zcl_levelCb.c. */
+ * `level` is the u8 the caller is about to render. If the level module's wide
+ * value is that same level it is returned, giving the render path the sub-level
+ * precision a fade carries; otherwise something wrote the attribute directly,
+ * and the attribute is returned. Defined in zcl_levelCb.c. */
 u16 tuyaLight_levelWiden(u8 level);
+
+/* TRUE while nothing of this lamp can be seen: off, or just coming up. */
+bool tuyaLight_levelDark(void);
+
+/* TRUE while it fades to off. The on/off attribute says "on" until it is there. */
+bool tuyaLight_levelGoingOff(void);
+
+/* Build 45. An On, Off or Toggle from outside, before it is applied. Settles a
+ * fade that is under way (a lamp fading to off comes back at its old brightness)
+ * and turns a Toggle into the On or Off it means. Returns TRUE if the lamp fades
+ * there by itself (OnOffTransitionTime) and nothing is left to do. */
+bool tuyaLight_levelOnOffCmd(u8 *cmd);
+
+/* Fade to off and keep the brightness for the next On. Deciseconds. */
+void tuyaLight_levelFadeOff(u16 transitionTime);
+
+/* A scene: lit at `level`, or off with `level` for the next On. Deciseconds. */
+void tuyaLight_levelScene(bool on, u8 level, u16 transitionTime);
 
 void light_adjust(void);
 void light_fresh(void);
 
-/* Build 25. End any in-flight level/colour transition WITHOUT touching the
- * output, so no further transition step can run.
- *
- * light_fresh() stops a running effect - correct, a user command should take
- * the output back - but light_applyUpdate() calls light_fresh() on EVERY step
- * of a transition, so a 3 s fade calls it ~30 times over 3 s. An effect started
- * one second after a fade was therefore killed by the tail of that fade, about
- * 100 ms later. It looked random: start the effect after the fade finishes and
- * it survives, start it during and it dies.
- *
- * lightFx_start() calls these so that starting an effect takes ownership of the
- * output. A NEW level/colour command still stops the effect, as intended; an
- * OLD one can no longer reach forward in time to kill it. */
+/* A show is about to take the LEDs: end a running level or colour fade where it
+ * was heading, without drawing. Every step of a fade calls light_fresh(), which
+ * stops a show, so a fade left running killed a show started after it. Build 45
+ * settles the fade at its end, so the lamp returns from the show to what was
+ * asked for and not to wherever the fade happened to be. */
 void tuyaLight_levelTransitionCancel(void);
 void tuyaLight_colorTransitionCancel(void);
-void light_applyUpdate(u8 *curLevel, u16 *curLevel256, s32 *stepLevel256, u16 *remainingTime, u8 minLevel, u8 maxLevel, bool wrap);
-void light_applyUpdate_16(u16 *curLevel, u32 *curLevel256, s32 *stepLevel256, u16 *remainingTime, u16 minLevel, u16 maxLevel, bool wrap);
 
+/* Blink `times` times, 0xFF = until stopped. light_blink_request() is the one to
+ * use for a command from the network: it leaves a running show alone. */
+void light_blink_request(u8 times, u16 ledOnTime, u16 ledOffTime);
 void light_blink_start(u8 times, u16 ledOnTime, u16 ledOffTime);
 void light_blink_stop(void);
+void light_blink_cancel(void);
 
 #endif	/* _TUYA_LIGHT_CTRL_H_ */

@@ -64,7 +64,6 @@ void moes_flashCfgLoad(void){
 	g_moesCfg.pmemory   = 1;
 	g_moesCfg.defbright = 100;
 	g_moesCfg.deftemp   = 100;
-	g_moesCfg.gmwr = 100; g_moesCfg.gmwg = 100; g_moesCfg.gmwb = 100;
 
 	/* pin_* left 0 on purpose: moes_chanInit() then takes the compiled
 	 * GPIO/PWM-channel path rather than a module-pin lookup. */

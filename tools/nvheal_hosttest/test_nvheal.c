@@ -14,18 +14,22 @@
 #include <string.h>
 
 #include "shim/tl_common.h"
+#include "../../light/moes_bootmark.h"
 #include "../../light/moes_nvitems.h"
 #include "../../light/moes_nvheal.h"
 
 #define FLASH_SIZE             0x100000u
 #define NV_REGION_START        0xD8000u
 #define NV_REGION_END          0xE8000u
+#define COUNTER_START          0xE0000u
 #define APP_START              0xE4000u
 #define SECTOR_SIZE            0x1000u
 #define MODULE_INFO_SIZE       0x200u
 #define OWNER_MAGIC            0x4D4F4553u
 
 #define SECTOR_VALID_CRC       0x7A7Au
+#define SECTOR_READY_CRC       0xFAFAu
+#define SECTOR_INVALID         0x5050u
 #define ITEM_VALID_SINGLE      0x7Au
 #define ITEM_INVALID           0x50u
 #define HEADER_VALID_CRC       0x7Au
@@ -49,6 +53,8 @@ typedef struct {
 	u8 itemId;
 	u8 used;
 } header_t;
+
+u8 g_moesBootMarkPrev;			/* why the lamp starts (moes_bootmark.c) */
 
 static u8 flashImage[FLASH_SIZE];
 static u16 nextIndex[2];
@@ -155,6 +161,7 @@ nv_sts_t nv_flashReadNew(u8 single, u8 id, u8 itemId, u16 len, u8 *buf)
 
 static void resetEnvironment(void)
 {
+	g_moesBootMarkPrev = MOES_RESTART_POWER;
 	memset(flashImage, 0xFF, sizeof(flashImage));
 	memset(nextIndex, 0, sizeof(nextIndex));
 	nextPayload[0] = APP_START + MODULE_INFO_SIZE;
@@ -430,6 +437,111 @@ static void testBadSectorCrcHeals(void)
 	expectHeal("bad sector CRC");
 }
 
+static void setSectorFlag(u8 sectorNo, u16 flag)
+{
+	memcpy(&flashImage[APP_START + (u32)sectorNo * SECTOR_SIZE], &flag, sizeof(flag));
+}
+
+/* Build 45. The power went in the last step of a page swap: the full sector is
+ * already invalid, its complete copy still says "ready". */
+static void testInterruptedPageSwapIsKept(void)
+{
+	u32 owner = OWNER_MAGIC;
+	resetEnvironment();
+	initSector(0);
+	addRecord(0, MOES_NV_ITEM_OWNER, &owner, 4, ITEM_VALID_SINGLE);
+	setSectorFlag(0, SECTOR_INVALID);
+	initSector(1);
+	addRecord(1, MOES_NV_ITEM_OWNER, &owner, 4, ITEM_VALID_SINGLE);
+	setSectorFlag(1, SECTOR_READY_CRC);
+	moes_nvHealPreStack();
+	moes_nvHealPostStack();
+	CHECK(eraseCount == 0, "a page swap cut short was taken for stock settings");
+	CHECK(writeCount == 0, "a page swap cut short rewrote the owner");
+}
+
+static void testReadyPageWithBadCrcHeals(void)
+{
+	u32 owner = OWNER_MAGIC;
+	resetEnvironment();
+	initSector(1);
+	addRecord(1, MOES_NV_ITEM_OWNER, &owner, 4, ITEM_VALID_SINGLE);
+	setSectorFlag(1, SECTOR_READY_CRC);
+	flashImage[APP_START + SECTOR_SIZE + 3] ^= 0x04;
+	expectHeal("ready page with a bad CRC");
+}
+
+/* What a wipe of our own leaves behind: the frame counter, and in the APP module
+ * the mark that the coming restart is no power cycle. */
+static void wipedLamp(u8 counterSector, u16 flag)
+{
+	u8 skip = 1;
+	u8 crcBytes[2] = { NV_MODULE_NWK_FRAME_COUNT, counterSector };
+	u32 start = COUNTER_START + (u32)counterSector * SECTOR_SIZE;
+	sector_t sector;
+
+	resetEnvironment();
+	initSector(0);
+	addRecord(0, MOES_NV_ITEM_SKIP_RST, &skip, 1, ITEM_VALID_SINGLE);
+	flashImage[0xD8000] = 0x12;		/* and something the stack wrote on its way down */
+	sector.usedFlag = flag;
+	sector.idName = NV_MODULE_NWK_FRAME_COUNT;
+	sector.opSect = (u8)(((xcrc32(crcBytes, 2, 0xFFFFFFFFu) & 0x3F) << 2) | counterSector);
+	memcpy(&flashImage[start], &sector, sizeof(sector));
+	memset(&flashImage[start + 4], 0x5A, 400);
+}
+
+static bool blankBut(u32 from, u32 to)
+{
+	for(u32 a = NV_REGION_START; a < NV_REGION_END; a++){
+		if((a < from || a >= to) && flashImage[a] != 0xFF){
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+/* Build 45: a lamp that is paired again must not start counting from zero. */
+static void testWipeKeepsTheFrameCounter(void)
+{
+	static const u8 why[] = { MOES_RESTART_GESTURE, MOES_RESTART_LEAVE };
+	static u8 before[2 * SECTOR_SIZE];
+
+	for(u8 i = 0; i < 4; i++){
+		wipedLamp(i & 1, (i & 1) ? SECTOR_READY_CRC : SECTOR_VALID_CRC);
+		g_moesBootMarkPrev = why[i >> 1];
+		memcpy(before, &flashImage[COUNTER_START], sizeof(before));
+		moes_nvHealPreStack();
+		CHECK(eraseCount == 14, "wipe %u: expected 14 sector erases, got %d", i, eraseCount);
+		CHECK(!memcmp(before, &flashImage[COUNTER_START], sizeof(before)), "wipe %u touched the frame counter", i);
+		CHECK(blankBut(COUNTER_START, COUNTER_START + 2 * SECTOR_SIZE), "wipe %u left something behind", i);
+		CHECK(moes_nvHealErased(), "wipe %u not reported", i);
+		moes_nvHealPostStack();
+		checkOwnerWrite("after a wipe");
+	}
+}
+
+/* The original firmware keeps its counter in the same place and shape. Everything
+ * of it goes, and so does a counter that is damaged. */
+static void testOtherCountersGo(void)
+{
+	static const u8 other[] = { MOES_RESTART_POWER, MOES_RESTART_SILENT, MOES_RESTART_UPDATE, MOES_RESTART_STUCK, 1, 0x55 };
+
+	for(u8 i = 0; i < sizeof(other); i++){
+		wipedLamp(0, SECTOR_VALID_CRC);
+		g_moesBootMarkPrev = other[i];
+		expectHeal("a frame counter that is not ours");
+		CHECK(blankBut(0, 0), "a foreign frame counter survived (reason 0x%02x)", other[i]);
+	}
+	wipedLamp(0, SECTOR_INVALID);
+	g_moesBootMarkPrev = MOES_RESTART_GESTURE;
+	expectHeal("frame counter sector marked invalid");
+	wipedLamp(0, SECTOR_VALID_CRC);
+	flashImage[COUNTER_START + 3] ^= 0x04;
+	g_moesBootMarkPrev = MOES_RESTART_GESTURE;
+	expectHeal("frame counter sector with a bad CRC");
+}
+
 static void testExactByteReadRejectsFourByteRecord(void)
 {
 	u8 value = 0xA5;
@@ -469,12 +581,16 @@ int main(void)
 	testInvalidLegacyRecordHeals();
 	testWrongOwnerMagicHeals();
 	testBadSectorCrcHeals();
+	testInterruptedPageSwapIsKept();
+	testReadyPageWithBadCrcHeals();
+	testWipeKeepsTheFrameCounter();
+	testOtherCountersGo();
 	testExactByteReadRejectsFourByteRecord();
 
 	if(failures){
 		printf("nvheal host test: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("nvheal host test: all 17 scenarios passed\n");
+	printf("nvheal host test: all 21 scenarios passed\n");
 	return 0;
 }

@@ -70,7 +70,7 @@
  * moes_resetSkipNextBoot()). moes_resetSkipNextBoot() performs an NV flash
  * write, which is not IRQ-safe (drv_flash.c takes IRQ-off critical sections and
  * is not re-entrant), and this reset is taken from the hardware-timer IRQ. The
- * missing mark is safe for the 3-power-cycle gesture because the ~60 s
+ * missing mark is safe for the power-cycle gesture because the ~60 s
  * wedge->reset->wedge cycle is far longer than factory_reset.c's 2 s clear
  * window, so the power count can never accumulate to the threshold
  * (liveness_redesign.md S2.4). Rescue probation is unaffected: it counts every

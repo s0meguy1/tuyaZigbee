@@ -1,9 +1,8 @@
 # Executes the real light/moes_dim.c on the host. That file is deliberately
 # free of SDK/ZCL/hardware dependencies so this needs no shim at all.
 #
-# This is the build-38 companion to build19_hosttest: that one proves the ramp
-# TIMING through the real zcl_levelCb.c, this one proves the output
-# ARITHMETIC. Neither can prove PWM; only an eye on a fixture can.
+# This one proves the output ARITHMETIC; lamp_hosttest proves the timing of the
+# fades by running the whole light code.
 
 .PHONY: check
 check: test_level_curve

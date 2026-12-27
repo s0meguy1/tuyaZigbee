@@ -2,8 +2,8 @@
 """Fail-closed applicator for the pinned Telink SDK modifications.
 
 The extracted SDK is deliberately ignored by git.  This tool only accepts the
-five recorded pristine files or the five recorded patched files: mixed,
-missing, or locally edited trees are rejected before a target is compiled.
+recorded pristine files or the recorded patched files: mixed, missing, or
+locally edited trees are rejected before a target is compiled.
 It implements the small unified patch itself so the Windows extraction flow
 does not depend on a separately installed ``patch`` executable.
 """

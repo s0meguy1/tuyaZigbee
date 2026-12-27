@@ -41,6 +41,8 @@
 #include "factory_reset.h"
 #include "moes_flashcfg.h"
 #include "moes_bootmark.h"
+#include "moes_health.h"
+#include "moes_hub.h"
 #include "moes_nvheal.h"
 #include "light_effects.h"
 #include "moes_rescue.h"
@@ -128,6 +130,12 @@ ev_timer_event_t *tuyaLightAttrsStoreTimerEvt = NULL;
 
 #if MOES_TS0505B
 static void tuyaLight_reportingTabSanitize(void);
+
+/* After a command to a group, all its lamps have the same news at the same
+ * moment. Each waits a time of its own before it reports. */
+#define REPORT_SPREAD_MS     2000
+static bool s_reportHeld = FALSE;
+static u32  s_reportHeldTick, s_reportHeldUs;
 #endif
 
 
@@ -154,6 +162,53 @@ void stack_init(void)
     zb_zdoCbRegister((zdo_appIndCb_t *)&appCbLst);
 }
 
+#if MOES_TS0505B
+/* Every message for the lamp's endpoint. */
+static void tuyaLight_rxHandler(void *arg)
+{
+	apsdeDataInd_t *ind = (apsdeDataInd_t *)arg;
+
+	/* On the update cluster all but the notice of an update answers the lamp. */
+	moes_hubHeard(ind->indInfo.src_short_addr, (ind->indInfo.cluster_id == ZCL_CLUSTER_OTA) &&
+				  (ind->asduLen > 2) && (ind->asdu[2] != ZCL_CMD_OTA_IMAGE_NOTIFY));
+
+	if((ind->indInfo.dst_addr_mode == APS_SHORT_GROUPADDR_NOEP) && !s_reportHeld &&
+	   zcl_reportingEntryActiveNumGet()){
+		s_reportHeld = TRUE;
+		s_reportHeldTick = clock_time();
+		s_reportHeldUs = (zb_random() % REPORT_SPREAD_MS) * 1000;
+		reportAttrTimerStop();
+	}
+
+	zcl_rx_handler(arg);
+}
+#endif
+
+#if MOES_TS0505B
+/* zcl_register() applies the start-up settings: on, off, a level, a colour
+ * temperature. They are meant for the power coming back. After a restart of its
+ * own the lamp goes on as it was. */
+static void tuyaLight_zclRegister(void)
+{
+	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
+	zcl_levelAttr_t *pLevel = zcl_levelAttrGet();
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	u8 onOff = pOnOff->startUpOnOff;
+	u8 level = pLevel->startUpCurrentLevel;
+	u16 mireds = pColor->startUpColorTemperatureMireds;
+
+	if(moes_bootMarkIsOwn(g_moesBootMarkPrev)){
+		pOnOff->startUpOnOff = ZCL_START_UP_ONOFF_SET_ONOFF_TO_PREVIOUS;
+		pLevel->startUpCurrentLevel = ZCL_START_UP_CURRENT_LEVEL_TO_PREVIOUS;
+		pColor->startUpColorTemperatureMireds = ZCL_START_UP_COLOR_TEMPERATURE_MIREDS_TO_PREVIOUS;
+	}
+	zcl_register(TUYA_LIGHT_ENDPOINT, TUYALIGHT_CB_CLUSTER_NUM, (zcl_specClusterInfo_t *)g_tuyaLightClusterList);
+	pOnOff->startUpOnOff = onOff;
+	pLevel->startUpCurrentLevel = level;
+	pColor->startUpColorTemperatureMireds = mireds;
+}
+#endif
+
 /*********************************************************************
  * @fn      user_app_init
  *
@@ -172,7 +227,11 @@ void user_app_init(void)
     zcl_init(tuyaLight_zclProcessIncomingMsg);
 
 	/* Register endPoint */
+#if MOES_TS0505B
+	af_endpointRegister(TUYA_LIGHT_ENDPOINT, (af_simple_descriptor_t *)&tuyaLight_simpleDesc, tuyaLight_rxHandler, moes_healthSent);
+#else
 	af_endpointRegister(TUYA_LIGHT_ENDPOINT, (af_simple_descriptor_t *)&tuyaLight_simpleDesc, zcl_rx_handler, NULL);
+#endif
 #if AF_TEST_ENABLE
 	/* A sample of AF data handler. */
 	af_endpointRegister(SAMPLE_TEST_ENDPOINT, (af_simple_descriptor_t *)&sampleTestDesc, afTest_rx_handler, afTest_dataSendConfirm);
@@ -183,7 +242,11 @@ void user_app_init(void)
 	zcl_reportingTabInit();
 
 	/* Register ZCL specific cluster information */
+#if MOES_TS0505B
+	tuyaLight_zclRegister();
+#else
 	zcl_register(TUYA_LIGHT_ENDPOINT, TUYALIGHT_CB_CLUSTER_NUM, (zcl_specClusterInfo_t *)g_tuyaLightClusterList);
+#endif
 
 #if ZCL_GP_SUPPORT
 	/* Initialize GP */
@@ -275,10 +338,19 @@ s32 tuyaLightAttrsStoreTimerCb(void *arg)
 	return -1;
 }
 
+/* A second after the last change, so that a fade is stored once and not at every
+ * step. Build 45: but at least once a minute, whatever keeps changing the lamp. */
 void tuyaLightAttrsStoreTimerStart(void)
 {
+	static u32 firstChange;
+
 	if(tuyaLightAttrsStoreTimerEvt){
+		if(clock_time_exceed(firstChange, 60 * 1000 * 1000)){
+			return;
+		}
 		TL_ZB_TIMER_CANCEL(&tuyaLightAttrsStoreTimerEvt);
+	}else{
+		firstChange = clock_time();
 	}
 	tuyaLightAttrsStoreTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLightAttrsStoreTimerCb, NULL, 1000);//200);
 }
@@ -299,6 +371,14 @@ void report_handler(void)
 		if(zcl_reportingEntryActiveNumGet()){
 			u16 second = 1;//TODO: fix me
 
+#if MOES_TS0505B
+			if(s_reportHeld){
+				if(!clock_time_exceed(s_reportHeldTick, s_reportHeldUs)){
+					return;
+				}
+				s_reportHeld = FALSE;
+			}
+#endif
 			reportNoMinLimit();
 
 			//start report timer
@@ -317,6 +397,10 @@ void app_task(void)
 	 * This board has no button; running the scanner on it synthesises a
 	 * permanently-held VK_SW1 and factory-resets the light every 5 s. */
 	app_key_handler();
+#endif
+#if MOES_TS0505B
+	moes_healthTask();
+	moes_hubTask();
 #endif
 	localPermitJoinState();
 	if(BDB_STATE_GET() == BDB_STATE_IDLE){
@@ -439,6 +523,7 @@ void user_init(bool isRetention)
 	moes_nvHealPostStack();
 
 	moes_rescueBootCheck();
+	moes_healthInit();
 
 	/* Build 36: the fixture's light-show index (one private NV byte). After
 	 * stack_init() for the same reason as everything above it. */
@@ -466,6 +551,8 @@ void user_init(bool isRetention)
 	 * flag's only visible effects (5-pulse join blink, faster OTA cadence)
 	 * live in zb_appCb.c where the join event fires. */
 	light_adjust();
+	/* And store it: a lamp that is set to toggle at every start needs to know. */
+	gLightCtx.lightAttrsChanged = TRUE;
 
 	/* User's Task */
 #if ZBHCI_EN
@@ -486,6 +573,14 @@ void user_init(bool isRetention)
     						0x0000, 0x003c, (u8 *)&reportableChange);
 
     /* Initialize BDB */
+#if MOES_TS0505B
+	/* Build 45: a lamp that has a network takes no touchlink. A remote held next to
+	 * it could reset it or carry it off to another network. One that has none still
+	 * does, and so does this one again after a wipe. */
+	if(!zb_isDeviceFactoryNew()){
+		g_bdbCommissionSetting.touchlinkEnable = 0;
+	}
+#endif
 	bdb_init((af_simple_descriptor_t *)&tuyaLight_simpleDesc, &g_bdbCommissionSetting, &g_zbDemoBdbCb, 1);
 }
 

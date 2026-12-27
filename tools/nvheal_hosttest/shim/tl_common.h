@@ -19,6 +19,7 @@ typedef enum {
 	NV_ITEM_LEN_NOT_MATCH = 5,
 } nv_sts_t;
 
+#define NV_MODULE_NWK_FRAME_COUNT 4
 #define NV_MODULE_APP 6
 
 void flash_read(u32 addr, u32 len, u8 *buf);

@@ -40,6 +40,23 @@
  *     and reports after any unicast change (never after group frames, so a
  *     show does not trigger nineteen replies).
  *
+ * BUILD 45, from the wish list of 2026-12-26:
+ *
+ *   * A white STROBE that lies over whatever the show draws. The cue list runs on
+ *     underneath and is where it should be when the strobe ends.
+ *   * DRAWS: "of lamps 6 to 18, one or two strobe now", worked out by every lamp
+ *     for itself from a seed sent with the start.
+ *   * A DIMMER over the whole show that no cue can change; at 0 it runs unseen.
+ *   * 64 cues, and cues that set phase, spread, density, duration, takeover,
+ *     style, colour fade or start a strobe.
+ *   * A lamp that missed the start JOINS at the right second.
+ *   * Colours fade, effects can stay on the show's colour, and white can come
+ *     from the white LEDs (four times the light of red, green and blue together).
+ *   * Fades, pulses and hues move in fine steps, and everything is timed from the
+ *     moment a cue was meant for, not from the tick that found it.
+ *   * Under takeover "hold" a lamp switched OFF stays dark until it is switched
+ *     on. Before, the next cue that started an effect lit it again.
+ *
  * @date    2026
  *******************************************************************************************************/
 
@@ -83,7 +100,7 @@ typedef enum {
 } moes_effect_e;
 
 /* Everything a show can set. Reportable; persists in RAM until changed (the
- * index persists in NV). Nothing here is reset by a stop: the state is always
+ * index persists in NV). The first part is not reset by a stop: it is always
  * exactly what was last written. */
 typedef struct {
 	u8  effect;      /* moes_effect_e, MOES_EF_STEADY when idle */
@@ -99,6 +116,13 @@ typedef struct {
 	u16 duration;    /* ms an effect runs before stopping itself, 0 = forever */
 	u8  cueRun;      /* 0 idle, 1 running once, 2 looping */
 	u8  cueCount;    /* entries loaded (contiguous from 0) */
+	/* Build 45. These go back to their defaults when a show ends, so that none
+	 * can spoil a later show that does not know them. */
+	u8  dimmer;      /* 0..100 percent of the light, 100 default */
+	u8  style;       /* MOES_FX_STYLE_*, 0 default */
+	u8  strobeLevel; /* 1..254, 254 default */
+	u16 colourFade;  /* ms a change of hue or saturation takes, 0 default */
+	u32 seed;        /* what the draws are made from */
 } moes_fx_t;
 
 extern moes_fx_t g_moesFx;
@@ -109,17 +133,20 @@ void lightFx_init(void);
 /* After stack_init() (nv_init() lives inside it): restore the fixture index. */
 void lightFx_nvLoad(void);
 
-/* Start an effect with the current parameters; the same effect restarts from
- * its first frame. MOES_EF_STEADY stops everything, including a cue list.
- * Returns FALSE for an unknown effect or when no timer could be allocated. */
-bool lightFx_start(u8 effect);
-
 /* Hand the output back to the ZCL state. A running cue list carries on unless
  * abortSequence is set. */
 void lightFx_stop(bool abortSequence);
 
+/* A command is about to change the light. Under takeover policy 0 that ends the
+ * show, also a list that is between two steps and shows nothing just now. */
+void lightFx_giveWay(void);
+
 /* True while an effect owns the output stage. */
 bool lightFx_active(void);
+
+/* True while a show runs: an effect, a strobe, or a cue list, also between two
+ * steps that show nothing. */
+bool lightFx_running(void);
 
 /* True while an effect must survive a ZCL command (takeover policy 1). */
 bool lightFx_holdsOutput(void);
@@ -128,25 +155,20 @@ bool lightFx_holdsOutput(void);
  * OFF blacks the effect out and an ON brings it back. */
 void lightFx_zclOnOff(u8 onOff);
 
-/* Apply a parsed datapoint frame now (delay is the caller's business). */
-bool lightFx_applyFrame(const moes_fxFrame_t *f);
+/* Apply a parsed datapoint frame now (delay is the caller's business). Returns
+ * MOES_FXE_NONE, or why it was refused, with the detail in *detail. */
+u8 lightFx_applyFrame(const moes_fxFrame_t *f, u8 *detail);
 
-/* Cue list. Entries arrive in wire form (moes_fxwire.h), n at a time from
- * `start`; start 0 begins a new list. A list runs only once every entry from 0
+/* Cue list. Checked entries arrive in wire form (moes_fxwire.h), n at a time
+ * from `start`; start 0 begins a new list, and so does any other part once the
+ * list has been run, saved or recalled. A list runs only once every entry from 0
  * to the highest loaded has arrived. */
 bool lightFx_cueLoad(u8 start, const u8 *wire, u8 n);
-bool lightFx_cueRun(u8 mode);
 
-/* Build 43: stored shows, MOES_FX_CUE_SLOTS flash slots. Save needs a complete
- * RAM list (every entry arrived); recall replaces the RAM list and stops a
- * running one. Slot 0 is restored into RAM by lightFx_nvLoad() at boot, so a
- * cue_run after a power cut plays the stored show without an upload. */
-bool lightFx_cueSave(u8 slot);
-bool lightFx_cueRecall(u8 slot);
-u8   lightFx_cueSlots(void);
-
-/* Fill a report with the current state. */
+/* Fill the reports with the current state. The second one leaves the error to
+ * the caller. */
 void lightFx_report(moes_fxReport_t *out);
+void lightFx_report2(moes_fxReport2_t *out);
 
 /* Implemented by zcl_tuyaMfg.c. The engine changed state on its own (a
  * duration ran out, a cue list finished) - report it if anyone is listening. */

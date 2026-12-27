@@ -61,16 +61,26 @@ failure whose only symptom is a fixture that looks fine in Zigbee2MQTT.
   described the erased records; the write corrupted the sector and the SDK's
   next NV write hung (12/12 PC samples in `factoryRst_powerCntSave`).
 * **Build 29** erased, reset, and deferred the marker behind a `DEEP_ANA_REG`
-  guard. **`DEEP_ANA_REG*` does NOT survive `SYSTEM_RESET` on this part**, so the
-  guard read clear every boot and the device erased and reset **forever**.
+  guard. The guard read clear on every boot and the device erased and reset
+  **forever**. (Measured on the bench on 2026-12-26: 0x3a, 0x3b and 0x3c keep
+  their value over `SYSTEM_RESET` and a power cut clears them; 0x35 to 0x39 do
+  not keep it.)
 * **Build 30 works** because `moes_nvHealPreStack()` erases *before*
   `stack_init()` using a direct flash scan (the NV API is not up yet), so
   `nv_init()` initialises against blank flash and nothing can disagree. No reset
   is needed. `moes_nvHealPostStack()` writes the marker afterwards through the
   normal API.
 
+* **Build 45** no longer erases the network's frame counter (module 4) when the
+  restart is the end of a wipe the lamp made itself. Neighbours that still know
+  the lamp ignore everything it sends until its counter is past the old one, so
+  a lamp paired again from zero could look deaf for days. It asks the restart
+  reason in 0x3b (`moes_bootmark.h`); if that is ever wrong, the counter is lost
+  as before and nothing else happens.
+
 **Rule:** do not move the erase, the marker write, or the reset relative to
-`stack_init()`. Do not reintroduce a `DEEP_ANA_REG` guard across a reset.
+`stack_init()`. Never let *whether* to erase or to reset depend on a register
+that has to survive a reset.
 
 ## 4. NV item ids — `light/moes_nvitems.h`
 
@@ -109,6 +119,10 @@ Not brick-risk, but fleet-visible and easy to get wrong:
 * The brightness curve must match stock's linear map into `brightmin..brightmax`
   percent. Squaring the level is 5x dimmer than stock at level 51 and only 1.3x
   at 191 — so it looks right at full brightness and plainly wrong when dimmed.
+  Since build 48 this holds for the setting `stock`, which every lamp has until it is
+  told otherwise. `even` is another scale: never give it to one lamp of a room alone,
+  and never make it the default, or a room that was chosen by eye changes with an
+  update. Levels inside light shows always mean the stock curve.
 
 ---
 
@@ -149,6 +163,28 @@ git diff --name-only | xargs grep -l "OTA-CRITICAL" 2>/dev/null
 
 Empty output means the OTA path is untouched. That is the check to run before
 concluding you are exempt, and the one to run before concluding you are not.
+
+---
+
+## 8. Library functions that are in no header — `light/moes_hub.c`
+
+The self-repair calls `nwkValidNeighborToFwd()`, `nwkRoutingTabEntryDstFind()`,
+`nwkRoutingTabEntryCreate()` and `nwkRoutingTabEntryDstDel()` of `libzb_router.a`, and
+writes into the neighbour table and the route entry for the hub. Their arguments,
+results and effects were read from the disassembly of the library this SDK ships
+(`nwk_fwdPacket`, `nwkRoutingTabGetNextHop`). A header would make the compiler notice
+a change. Here nothing does: the image links, boots, and writes to the wrong place
+two minutes after the first lost message.
+
+**With every other SDK or library:** disassemble these four again and compare how
+`nwk_fwdPacket` picks a way, then provoke it on a bench lamp by wire (write into its
+neighbour table that the hub does not hear it, set the counter it knows of the hub
+ahead) and see it come back each time. The simulator's network (`tools/lamp_hosttest/sim.c`) is a model of the
+present library: it cannot show that another one behaves alike.
+
+**A restart is the last resort and must stay rare and dark.** Every condition in
+`restartDue()` is there because a whole house of lamps runs this code and loses the hub
+at the same second.
 
 ## The rule that underpins all of these
 

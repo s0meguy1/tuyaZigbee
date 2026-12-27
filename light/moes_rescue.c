@@ -16,6 +16,12 @@
 #include "moes_nvitems.h"
 #include "moes_rescue.h"
 
+/* The pairing gesture is a row of quick boots too; it must never look like a
+ * lamp that cannot stay up. */
+#if defined(FACTORY_RESET_POWER_CNT_THRESHOLD) && (FACTORY_RESET_POWER_CNT_THRESHOLD >= MOES_RESCUE_FAIL_THRESHOLD)
+#error "the pairing gesture must need fewer quick boots than the storm flag"
+#endif
+
 #if (MOES_TS0505B && MOES_RESCUE_ENABLE)
 
 /* Our own NV items in NV_MODULE_APP. Item ids are per-module and the SDK's
@@ -31,6 +37,7 @@
 #define MOES_BOOT_GROWNUP_SECONDS       60
 
 static bool s_rescue    = FALSE;
+static bool s_prevYoung = FALSE;
 static u8   s_failCnt   = 0;
 static u8   s_minsLeft  = 0;
 static ev_timer_event_t *s_stableTimer = NULL;
@@ -73,6 +80,7 @@ void moes_rescueBootCheck(void)
 	if(moes_nvReadByteExact(MOES_NV_ITEM_BOOT_YOUNG, &prevYoung) != NV_SUCC){
 		prevYoung = 0;
 	}
+	s_prevYoung = prevYoung ? TRUE : FALSE;
 
 	/* Clamp, for the same reason factory_reset.c does: never let an
 	 * out-of-range NV byte drive control flow. The direction is safe
@@ -156,6 +164,16 @@ s32 moes_rescueGrownupCb(void *arg)
 bool moes_rescueActive(void)
 {
 	return s_rescue;
+}
+
+/*********************************************************************
+ * @fn      moes_rescuePrevYoung
+ *
+ * @brief   The start before this one did not last a minute.
+ */
+bool moes_rescuePrevYoung(void)
+{
+	return s_prevYoung;
 }
 
 /*********************************************************************
@@ -254,6 +272,7 @@ void moes_rescueStableTimerStart(void)
 
 void moes_rescueBootCheck(void){}
 bool moes_rescueActive(void){ return FALSE; }
+bool moes_rescuePrevYoung(void){ return FALSE; }
 void moes_rescueStableTimerStart(void){}
 void moes_rescueClear(void){}
 u8   moes_rescueFailCount(void){ return 0; }

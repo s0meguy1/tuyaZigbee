@@ -40,6 +40,7 @@
 #include "zb_api.h"
 #include "zcl_include.h"
 #include "tuyaLight.h"
+#include "tuyaLightCtrl.h"
 
 
 /*********************************************************************
@@ -56,10 +57,14 @@ static void tuyaLight_sceneRecallReqHandler(zclIncomingAddrInfo_t *pAddrInfo, zc
 {
 	u8 extLen = 0;
 
-#ifdef ZCL_ON_OFF
-	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
+	/* The table keeps whole seconds and tenths apart; the commands below want
+	 * tenths. Build 45: the seconds used to go in as if they were tenths, so a
+	 * scene faded ten times too fast. */
+	u32 time = (u32)pScene->transTime * 10u + pScene->transTime100ms;
+	u16 transitionTime = (u16)((time > 0xFFFEu) ? 0xFFFEu : time);
 
-	pOnOff->onOff = pScene->extField[extLen+3];
+#ifdef ZCL_ON_OFF
+	bool on = pScene->extField[extLen+3] ? TRUE : FALSE;
 	extLen += 4;
 #endif
 
@@ -91,21 +96,12 @@ static void tuyaLight_sceneRecallReqHandler(zclIncomingAddrInfo_t *pAddrInfo, zc
 #endif
 #endif
 
-#ifdef ZCL_LEVEL_CTRL
-	moveToLvl_t moveToLevel;
-	moveToLevel.level = level;
-	moveToLevel.transitionTime = pScene->transTime;
-	moveToLevel.optPresent = 0;
-
-	tuyaLight_levelCb(pAddrInfo, ZCL_CMD_LEVEL_MOVE_TO_LEVEL, &moveToLevel);
-#endif
-
 #ifdef ZCL_LIGHT_COLOR_CONTROL
 #if COLOR_RGB_SUPPORT && COLOR_CCT_SUPPORT
 	if(colorMode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS){
 		zcl_colorCtrlMoveToColorTemperatureCmd_t move2ColorTemp;
 		move2ColorTemp.colorTemperature = colorTemperatureMireds;
-		move2ColorTemp.transitionTime = pScene->transTime;
+		move2ColorTemp.transitionTime = transitionTime;
 		move2ColorTemp.optPresent = 0;
 
 		tuyaLight_colorCtrlCb(pAddrInfo, ZCL_CMD_LIGHT_COLOR_CONTROL_MOVE_TO_COLOR_TEMPERATURE, &move2ColorTemp);
@@ -113,7 +109,7 @@ static void tuyaLight_sceneRecallReqHandler(zclIncomingAddrInfo_t *pAddrInfo, zc
 		zcl_colorCtrlMoveToHueAndSaturationCmd_t move2HueAndSat;
 		move2HueAndSat.hue = hue;
 		move2HueAndSat.saturation = saturation;
-		move2HueAndSat.transitionTime = pScene->transTime;
+		move2HueAndSat.transitionTime = transitionTime;
 		move2HueAndSat.optPresent = 0;
 
 		tuyaLight_colorCtrlCb(pAddrInfo, ZCL_CMD_LIGHT_COLOR_CONTROL_MOVE_TO_HUE_AND_SATURATION, &move2HueAndSat);
@@ -122,18 +118,25 @@ static void tuyaLight_sceneRecallReqHandler(zclIncomingAddrInfo_t *pAddrInfo, zc
 	zcl_colorCtrlMoveToHueAndSaturationCmd_t move2HueAndSat;
 	move2HueAndSat.hue = hue;
 	move2HueAndSat.saturation = saturation;
-	move2HueAndSat.transitionTime = pScene->transTime;
+	move2HueAndSat.transitionTime = transitionTime;
 	move2HueAndSat.optPresent = 0;
 
 	tuyaLight_colorCtrlCb(pAddrInfo, ZCL_CMD_LIGHT_COLOR_CONTROL_MOVE_TO_HUE_AND_SATURATION, &move2HueAndSat);
 #elif COLOR_CCT_SUPPORT
 	zcl_colorCtrlMoveToColorTemperatureCmd_t move2ColorTemp;
 	move2ColorTemp.colorTemperature = colorTemperatureMireds;
-	move2ColorTemp.transitionTime = pScene->transTime;
+	move2ColorTemp.transitionTime = transitionTime;
 	move2ColorTemp.optPresent = 0;
 
 	tuyaLight_colorCtrlCb(pAddrInfo, ZCL_CMD_LIGHT_COLOR_CONTROL_MOVE_TO_COLOR_TEMPERATURE, &move2ColorTemp);
 #endif
+#endif
+
+	/* Colour first: a lamp that is still off takes it at once and comes on in
+	 * it. The level code switches the lamp, so it comes up from dark, and one
+	 * that goes off fades there and keeps the scene's level for its next On. */
+#if defined(ZCL_ON_OFF) && defined(ZCL_LEVEL_CTRL)
+	tuyaLight_levelScene(on, level, transitionTime);
 #endif
 }
 

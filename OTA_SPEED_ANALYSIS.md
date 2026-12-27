@@ -1,5 +1,25 @@
 # OTA speed analysis — why 201,570 B took 54 minutes
 
+> **How it ended (2026-12-26, build 48): 228 KB in 97 seconds**, about 2,350
+> bytes/s, 38 times the rate measured below. What follows is the analysis of
+> 2026-08-15 as it was written. This is what became of its open questions:
+>
+> * **The pause between blocks was worth lowering, all the way.** With
+>   `"image_block_response_delay": 1` in the request (zigbee2mqtt 2.14 takes it; 0
+>   means "not set" to it, so 250) even the old one-block-at-a-time client of build
+>   44 took 48 fixtures in 174 to 341 s each, median 213 s, instead of about 25
+>   minutes. Not one transfer failed for it.
+> * **The round trip was the next limit, not the block size.** It is 45 to 60 ms for
+>   every 48 bytes. From build 45 the fixture asks for 32 blocks at once with an
+>   Image Page Request, takes them in any order, and asks again only for the one that
+>   is missing. The block stayed at 48 bytes, so section 6 item 1 was never needed.
+> * **The 5 s wait of section 5** is now four times what a block lately took, at least
+>   0.4 s.
+>
+> Both halves are needed: with the default pause of 250 ms a build 45 fixture would
+> still take about 20 minutes (4,748 blocks). Table and request: [README](README.md#updates-in-a-minute-and-a-half);
+> code: `zigbee/ota/ota.c` in the SDK patch; tests: `tools/lamp_hosttest/test_ota.py`.
+
 **Date:** 2026-08-15
 **Device:** `<redacted-device>` (build 04 conversion image, served from
 `<ota-server>:8093`).

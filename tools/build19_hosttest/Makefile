@@ -1,27 +1,14 @@
-# Focused Build 19 source-contract checks. This is intentionally host-only:
-# it verifies the firmware wiring and attribute tables but cannot prove PWM
-# output; that requires visual LED confirmation or direct PWM-register reads.
+# Source-contract checks: wiring, attribute tables, the converter's effect list,
+# the OTA warnings and no device identity in the published tree. Host only.
+#
+# What the lamp DOES (level, on/off, colour, power cuts) is tested by running the
+# real code in ../lamp_hosttest. The two C tests that used to live here, with
+# their stand-in SDK headers, moved there in build 45.
 
 .PHONY: check
-check: test_onoff test_level
+check:
 	python3 test_build19_source.py
-	./test_onoff
-	./test_level
-
-CC      ?= cc
-CFLAGS  ?= -std=c99 -Wall -O1 -g
-CPPFLAGS = -I. -Ionoff_shim -D__PROJECT_TL_DIMMABLE_LIGHT__=1
-
-test_onoff: test_onoff.c ../../light/zcl_onOffCb.c ../../light/tuyaLight.h \
-            ../../light/tuyaLightCtrl.h onoff_shim/tl_common.h \
-            onoff_shim/zb_api.h onoff_shim/zcl_include.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ test_onoff.c ../../light/zcl_onOffCb.c
-
-test_level: test_level.c ../../light/zcl_levelCb.c ../../light/tuyaLight.h \
-            ../../light/tuyaLightCtrl.h onoff_shim/tl_common.h \
-            onoff_shim/zb_api.h onoff_shim/zcl_include.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DZCL_LEVEL_CTRL=1 -o $@ test_level.c ../../light/zcl_levelCb.c
 
 .PHONY: clean
 clean:
-	rm -f test_onoff test_level
+	rm -rf __pycache__

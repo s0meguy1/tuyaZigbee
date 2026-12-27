@@ -12,6 +12,7 @@
 #include "tl_common.h"
 #include "zb_api.h"
 #include "zcl_include.h"
+#include "moes_bootmark.h"
 #include "moes_liveness.h"
 
 #if (MOES_TS0505B && MOES_LIVENESS_ENABLE)
@@ -83,7 +84,9 @@ static s32 moes_livenessHwSampleCb(void *arg)
 			s_lastProgress = s_progress;
 			s_noProgress   = 0;
 		}else if(++s_noProgress >= MOES_LIVENESS_PROGRESS_RESET_TICKS){
-			/* Wedged regardless of joined state. Unmarked reset (see above). */
+			/* Wedged regardless of joined state. Not marked in NV (see above),
+			 * but in the register that needs none. */
+			moes_bootMarkSet(MOES_RESTART_STUCK);
 			SYSTEM_RESET();
 			s_noProgress = 0;   /* unreachable guard for a port where reset returns */
 		}

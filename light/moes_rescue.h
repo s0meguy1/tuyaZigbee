@@ -29,7 +29,7 @@
  *     probation. A boot whose predecessor grew up - a routine power-on, an
  *     outage restore, a breaker cycle - wipes the history instead. The
  *     2 s-windowed factory-reset gesture therefore can never trip it
- *     either (three quick gesture boots build at most 3 of 6).
+ *     either (five quick gesture boots build at most 5 of 6).
  *
  *   - When the counter reaches MOES_RESCUE_FAIL_THRESHOLD the flag is set
  *     and does exactly two things, both advisory: the OTA query interval
@@ -41,7 +41,7 @@
  *   - The stable clock (joined + scheduler progress for
  *     MOES_RESCUE_STABLE_MINUTES, with the build-09 confirmation minute)
  *     still clears the counter during long healthy runs, and the
- *     3-power-cycle factory-reset gesture still clears it on completion.
+ *     factory-reset gesture still clears it on completion.
  *
  * Flash wear is bounded: healthy boots write nothing here; a storming light
  * stops writing probation once latched and writes the one-byte young marker
@@ -70,8 +70,8 @@ extern "C" {
 
 /* Rapid-boot-storm boots before the advisory flag latches.
  *
- * Comfortably above the 3-power-cycle pairing gesture, whose quick boots
- * build at most 3 (and whose completed gesture calls moes_rescueClear()
+ * Above the pairing gesture's FACTORY_RESET_POWER_CNT_THRESHOLD quick boots
+ * (moes_rescue.c checks that; the completed gesture calls moes_rescueClear()
  * anyway). A watchdog-bounded reset loop reaches six in a few minutes. */
 #ifndef MOES_RESCUE_FAIL_THRESHOLD
 #define MOES_RESCUE_FAIL_THRESHOLD      6
@@ -109,6 +109,9 @@ void moes_rescueBootCheck(void);
  * gates the OTA query cadence and the join-blink pattern, nothing else. */
 bool moes_rescueActive(void);
 
+/* The start before this one did not last a minute. */
+bool moes_rescuePrevYoung(void);
+
 /* One-shot: clears the boot "young" marker. Scheduled by
  * moes_rescueBootCheck(); exposed for the hosttest shim. */
 s32 moes_rescueGrownupCb(void *arg);
@@ -122,8 +125,7 @@ void moes_rescueStableTimerStart(void);
 
 /*
  * Declare this light healthy now and zero the counter. Called by the stable
- * clock, and by factoryRst_handler() when the user completes the
- * 3-power-cycle gesture.
+ * clock, and by factoryRst_handler() when the user completes the gesture.
  */
 void moes_rescueClear(void);
 

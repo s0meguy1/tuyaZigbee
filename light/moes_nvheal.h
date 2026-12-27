@@ -23,12 +23,12 @@
  * factoryRst_powerCntSave.
  *
  * Build 29 therefore erased, reset, and wrote the marker on the following boot,
- * guarding against a loop with an always-on analog register. That guard does
- * not survive SYSTEM_RESET on this part, so the flag read clear every boot and
- * the device erased and reset forever: NV 100% blank, marker never written,
- * 12/12 samples in flash_wait_done. Do not assume DEEP_ANA_REG* survives a soft
- * reset - it was never demonstrated to, and the build-24 boot-reason
- * breadcrumb rests on the same unproven assumption.
+ * guarding against a loop with an always-on analog register. That guard did not
+ * survive SYSTEM_RESET, so the flag read clear every boot and the device erased
+ * and reset forever: NV 100% blank, marker never written, 12/12 samples in
+ * flash_wait_done. (Measured on the bench on 2026-12-26: 0x3a, 0x3b and 0x3c
+ * do survive a soft reset, 0x35 to 0x39 do not. The boot-reason register of
+ * moes_bootmark.h is 0x3b.)
  *
  * THE FIX: CLASSIFY BEFORE THE STACK, AND DO NOT RESET AT ALL
  *
@@ -61,6 +61,14 @@
  * before every private byte read. Linked disassembly and host tests cover both
  * sides of that contract.
  *
+ * BUILD 45: A WIPED LAMP IS NOT A FOREIGN ONE
+ *
+ * Leaving the network and the pairing gesture erase every setting but the
+ * network layer's frame counter, which the SDK keeps on purpose: neighbours that
+ * still know the lamp ignore it until its counter is past the old one. The
+ * marker is gone too, so this pass erased the counter as well. It now leaves a
+ * sector alone that is a valid counter of this SDK's.
+ *
  * IDENTITY IS SAFE. The EUI-64 lives in the factory block at 0xFB000, far
  * outside the NV region. Verified on hardware: after erasing 0xD8000-0xE7FFF
  * the light still read its factory EUI and rejoined under its original address,
@@ -87,6 +95,9 @@ void moes_nvHealPreStack(void);
  * that it is coherent. A no-op for current owned NV.
  */
 void moes_nvHealPostStack(void);
+
+/* This start erased the settings, or found them erased by a wipe. */
+bool moes_nvHealErased(void);
 
 #if defined(__cplusplus)
 }

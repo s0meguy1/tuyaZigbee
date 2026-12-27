@@ -180,7 +180,7 @@ class Build19SourceContracts(unittest.TestCase):
 
         app = source("light/zb_appCb.c")
         self.assertIn("OTA_QUERY", app)
-        self.assertIn("light_blink_start(moes_rescueActive() ? 5 : 2", app)
+        self.assertIn("light_blink_request(moes_rescueActive() ? 5 : 2", app)
 
         # The SDK watchdog loop used to gate its 600 ms policy on the storm
         # flag. That is a third behaviour change, outside the exact-two-effect
@@ -485,7 +485,7 @@ class Build19SourceContracts(unittest.TestCase):
             r"ZCL_ATTRID_CURRENT_Y,\s+ZCL_DATA_TYPE_UINT16,\s+ACCESS_CONTROL_READ \| ACCESS_CONTROL_REPORTABLE,\s+\(u8\*\)&g_zcl_colorCtrlAttrs\.currentY",
         )
         move_start = color.index("static void tuyaLight_moveToColorProcess")
-        move_end = color.index("#if COLOR_CCT_SUPPORT", move_start)
+        move_end = color.index("\n}", move_start)
         move = color[move_start:move_end]
         self.assertIn("pColor->currentX = cmd->colorX;", move)
         self.assertIn("pColor->currentY = cmd->colorY;", move)
@@ -517,47 +517,40 @@ class Build19SourceContracts(unittest.TestCase):
             "level = 0x0A;", ctrl,
             "the 0x0A brightness floor collapses ZCL levels 1-9 onto 10",
         )
-        for fn in ("hwLight_colorUpdate_colorTemperature", "hwLight_colorUpdate_HSV2RGB"):
+        # Build 45: one place floors the level, and both render paths go through it.
+        floor = ctrl[ctrl.index("static u16 light_level256(u8 level)\n{"):]
+        floor = floor[: floor.index("\n}")]
+        self.assertIn(
+            "if(level < ZCL_LEVEL_ATTR_MIN_LEVEL){ level = ZCL_LEVEL_ATTR_MIN_LEVEL; }", floor,
+            "light_level256 must floor at the ZCL minimum, not 0x0A")
+        for fn in ("hwLight_colorUpdate_colorTemperature", "hwLight_colorUpdate_hueSat256"):
             body = ctrl[ctrl.index("void %s(" % fn):]
             body = body[: body.index("\n}")]
-            self.assertIn(
-                "if(level < ZCL_LEVEL_ATTR_MIN_LEVEL){ level = ZCL_LEVEL_ATTR_MIN_LEVEL; }",
-                body,
-                f"{fn} must floor at the ZCL minimum, not 0x0A",
-            )
+            self.assertIn("light_level256(level)", body, f"{fn} must take its level from light_level256")
 
-    def test_off_state_is_applied_after_level_and_colour(self) -> None:
-        """An off lamp must end up dark whatever a level or colour update did.
+    def test_an_off_lamp_is_only_ever_drawn_black(self) -> None:
+        """The on/off state decides what is drawn, in one place.
 
-        This replaces a build-35 test that asserted an on/off guard inside
-        hwLight_levelUpdate(). That guard was wrong-headed: hwLight_levelUpdate()
-        has no caller on a colour light, because light_fresh() only reaches
-        tuyaLight_updateLevel() in the #else of #ifdef ZCL_LIGHT_COLOR_CONTROL,
-        and that symbol is defined for the TS0505B. Tested on real fixtures
-        against unpatched neighbours: neither an OFF scene recall nor a raw
-        MoveToLevel on a dark lamp reproduced any fault, on either build.
-
-        What actually guarantees the behaviour is ordering inside light_fresh():
-        the colour/level render runs first and tuyaLight_updateOnOff() runs
-        LAST, so an off lamp is re-zeroed afterwards. Pin that ordering, since
-        it is the real contract.
+        Until build 44 light_fresh() drew the colour first and the off state last,
+        so an off lamp was lit for a moment by every colour or level command, and
+        "on" did not draw at all: a lit lamp stayed black after its join blink.
+        Build 45 has one function that draws, and it draws either black or the
+        lamp's own colour. What the LEDs show is tested in tools/lamp_hosttest;
+        this only pins that there is one way to them.
         """
         ctrl = source("light/tuyaLightCtrl.c")
-        body = ctrl[ctrl.index("void light_fresh(void)"):]
+        body = ctrl[ctrl.index("void hwLight_onOffUpdate(u8 onOff)\n{"):]
         body = body[: body.index("\n}")]
+        off = body[: body.index("return;")]
+        self.assertIn("if(!onOff){", off)
+        self.assertIn("moes_outSet(0, 0, 0, 0, 0);", off)
+        self.assertIn("tuyaLight_updateColor();", body[body.index("return;"):])
 
-        self.assertIn("tuyaLight_updateOnOff();", body)
-        render = max(
-            (body.index(fn) for fn in ("tuyaLight_updateColor();", "tuyaLight_updateLevel();")
-             if fn in body),
-            default=-1,
-        )
-        self.assertNotEqual(render, -1, "light_fresh must render level or colour")
-        self.assertGreater(
-            body.index("tuyaLight_updateOnOff();"), render,
-            "tuyaLight_updateOnOff() must run AFTER the render calls, or an off "
-            "lamp can be left lit by a level or colour update",
-        )
+        fresh = ctrl[ctrl.index("void light_fresh(void)\n{"):]
+        fresh = fresh[: fresh.index("\n}")]
+        self.assertIn("light_draw();", fresh)
+        for other in ("tuyaLight_updateColor(", "tuyaLight_updateLevel(", "moes_outSet("):
+            self.assertNotIn(other, fresh)
 
     def test_scenes_carry_colour_temperature_not_just_hue_saturation(self) -> None:
         """A scene on an RGB+CCT light must round-trip colour temperature.

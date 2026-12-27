@@ -9,11 +9,10 @@
  * inside the Tuya factory block at 0x0FB000 ("productId\0"... secret,
  * token, then 16 hex chars starting with the Telink OUI a4:c1:38).
  *
- * Reading these at boot keeps the replacement firmware data-driven the
- * way stock is: pin assignment, active level, PWM frequency, white-balance
- * trim and the factory-reset power-cycle count all come from flash, so a
- * hardware revision with different wiring needs no recompile. Everything
- * has a compiled fallback in device_config/light_ts0505b.h.
+ * Only the identity is read at boot. The board's own values (pins, active
+ * level, PWM frequency) are compiled in from device_config/light_ts0505b.h,
+ * for the reason given in moes_flashCfgLoad(); the maker's white balance is
+ * part of the colour figures in moes_color.c.
  *
  * @date    2026
  *******************************************************************************************************/
@@ -47,9 +46,6 @@ typedef struct {
 	u8  pin_r, pin_g, pin_b, pin_c, pin_w;
 	u8  lv_r, lv_g, lv_b, lv_c, lv_w;   /* active level, 1 = active high */
 
-	/* white-balance trim, percent */
-	u8  gmwr, gmwg, gmwb;
-
 	u8  defbright;       /* percent */
 	u8  deftemp;         /* percent */
 } moes_cfg_t;
@@ -74,7 +70,7 @@ bool moes_pinmapLookup(u8 jsonPin, moes_pinmap_t *out);
  * failure. The display-order Telink OUI (a4:c1:38) prefix is asserted. */
 bool moes_flashGetIeee(u8 *ieee);
 
-/* The 3-power-cycle reset counter must not count the soft resets the OTA
+/* The power-cycle reset counter must not count the soft resets the OTA
  * swap and the bank migration perform: set the skip flag before every
  * intentional SYSTEM_RESET(). Persisted in our own NV module. */
 void moes_resetSkipNextBoot(void);

@@ -134,19 +134,77 @@ unsigned int moes_fxPhaseOffsetMs(unsigned int periodMs, unsigned int phaseDeg)
 	return (periodMs * (phaseDeg % 360u)) / 360u;
 }
 
-unsigned char moes_fxFadeLevel(unsigned char from, unsigned char to,
-                               unsigned int elapsedMs, unsigned int fadeMs)
+unsigned int moes_fxFade(unsigned int from, unsigned int to,
+                         unsigned int elapsedMs, unsigned int fadeMs)
 {
-	unsigned int k;
-
-	if(fadeMs == 0u || elapsedMs >= fadeMs){
+	if(elapsedMs >= fadeMs){
 		return to;
 	}
-	/* elapsed < fade <= 65535 and |to - from| <= 255: the product is under
-	 * 1.7e7. Rounded to nearest so the last step lands exactly on `to`. */
-	k = elapsedMs;
+	/* 65280 * 65535 fits an unsigned 32 bits, with 17 million to spare. */
 	if(to >= from){
-		return (unsigned char)(from + ((unsigned int)(to - from) * k + fadeMs / 2u) / fadeMs);
+		return from + ((to - from) * elapsedMs) / fadeMs;
 	}
-	return (unsigned char)(from - ((unsigned int)(from - to) * k + fadeMs / 2u) / fadeMs);
+	return from - ((from - to) * elapsedMs) / fadeMs;
+}
+
+unsigned int moes_fxFadeTurn(unsigned int from, unsigned int to, unsigned int turn,
+                             unsigned int elapsedMs, unsigned int fadeMs)
+{
+	unsigned int up = (to + turn - from) % turn;   /* the way there, upwards */
+
+	if(elapsedMs >= fadeMs){
+		return to;
+	}
+	if(up <= turn / 2u){
+		return (from + (up * elapsedMs) / fadeMs) % turn;
+	}
+	return (from + turn - ((turn - up) * elapsedMs) / fadeMs) % turn;
+}
+
+unsigned int moes_fxShare(unsigned int x, unsigned int p, unsigned int full)
+{
+	while(p > 65535u){
+		p >>= 1;
+		x >>= 1;
+	}
+	/* Halving both can leave x one short of p, never beyond it. */
+	return p ? (x * full) / p : 0u;
+}
+
+unsigned int moes_fxHump(unsigned int position)
+{
+	/* |sin| over half a turn, 0..255 */
+	static const unsigned char hump[33] = {
+		  0,  25,  50,  74,  98, 120, 142, 162, 180, 197, 212, 225, 235, 244, 250, 254,
+		255, 254, 250, 244, 235, 225, 212, 197, 180, 162, 142, 120,  98,  74,  50,  25, 0
+	};
+	unsigned int at = position & 0x7FFFu;          /* 0..32767 = one hump */
+	unsigned int i = at >> 10;
+	unsigned int k = at & 1023u;
+
+	return (hump[i] * (1024u - k) + hump[i + 1u] * k) / 4u;
+}
+
+int moes_fxDrawPicked(unsigned int seed, unsigned char number, unsigned char first, unsigned char last,
+                      unsigned char min, unsigned char max, unsigned char index)
+{
+	unsigned int size = (unsigned int)last - first + 1u;
+	unsigned int mine, place, count, i;
+
+	if(index < first || index > last || max == 0 || min > max || max > size){
+		return 0;
+	}
+
+	/* My place in the random order: how many lamps have a smaller number. */
+	mine = moes_fxHash32(seed + index * 2654435761u);
+	place = 0;
+	for(i = first; i <= last; i++){
+		unsigned int other = moes_fxHash32(seed + i * 2654435761u);
+		if(other < mine || (other == mine && i < index)){
+			place++;
+		}
+	}
+
+	count = min + (moes_fxHash32(seed ^ ((number + 1u) * 2246822519u)) >> 8) % (max - min + 1u);
+	return (place + size - ((unsigned int)number * max) % size) % size < count;
 }

@@ -30,8 +30,9 @@ seconds later, and was fully functional.
 
 Zigbee2MQTT **caps permit-join at 254 seconds** and rejects any longer request
 outright. A conversion transfer takes roughly 35–85 minutes (four measured here: 36, 83,
-84 and 84 minutes). Custom-to-custom updates are far quicker, around 25. So a window opened
-when you start the transfer is always long gone by the time the device needs it.
+84 and 84 minutes). So a window opened when you start the transfer is always long gone by
+the time the device needs it. (Updates from custom to custom need no window, and take one
+and a half to six minutes: [README](../README.md#updates-in-a-minute-and-a-half).)
 
 **Open the window after the install completes, not before the transfer.**
 
@@ -52,7 +53,10 @@ send you chasing imaginary firmware bugs.
    compared. This is the only thing that makes the conversion reversible.
 2. **Serve the conversion container** (`light_TS0505B.tuya.zigbee`) over plain
    HTTP from a machine your Zigbee2MQTT host can reach. Verify the sha256 at
-   both ends.
+   both ends. Use the CONVERT image of
+   [build 40](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b40), the last one
+   that stock fixtures here really took, and update to build 44 and then 48 once the
+   fixture has rejoined. No later image has been tried on a stock fixture.
 3. **Deliver it by explicit per-device `url`** — never through the shared OTA
    index:
 
@@ -82,7 +86,7 @@ Expected, not faults:
 * **The light comes up amber at full brightness.** With NV erased there is
   nothing for the `TO_PREVIOUS` startup behaviours to restore, so the compiled
   defaults stand: on at level `0xFE`, colour temperature
-  `COLOR_TEMPERATURE_PHYSICAL_MAX` = 454 mireds = 2200 K. Amber at full
+  `COLOR_TEMPERATURE_PHYSICAL_MAX` = 500 mireds = 2000 K. Amber at full
   brightness is exactly what a freshly-erased fixture looks like.
 * **The first interview may fail** with `can not get active endpoints`.
   Zigbee2MQTT normally retries successfully about a minute later.

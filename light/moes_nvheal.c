@@ -5,9 +5,10 @@
  *
  *          MOES-DANGER (see DANGER_ZONES.md #3): NV heal erase/marker ordering.
  *          Build 28 wrote the marker too early and corrupted the sector; build 29
- *          guarded it with DEEP_ANA_REG, which does NOT survive SYSTEM_RESET on
- *          this part, and the device erased and reset forever. Do not move the
- *          erase, the marker write, or the reset relative to stack_init().
+ *          guarded it with an analog register that did not survive the reset, and
+ *          the device erased and reset forever. Do not move the erase, the marker
+ *          write, or the reset relative to stack_init(). (Measured 2026-12-26:
+ *          0x3a to 0x3c survive a soft reset, 0x35 to 0x39 do not.)
  *
  * @date    2026
  *******************************************************************************************************/
@@ -17,6 +18,7 @@
 #include "../common/comm_cfg.h"
 #include "tl_common.h"
 #include "zb_api.h"
+#include "moes_bootmark.h"
 #include "moes_nvitems.h"
 #include "moes_nvheal.h"
 #include "moes_rescue.h"
@@ -43,6 +45,10 @@
 #define MOES_NV_APP_SECTOR_SIZE    0x1000
 #define MOES_NV_APP_SECTOR_COUNT   2
 
+/* The network layer's outgoing frame counter: module 4, two sectors. */
+#define MOES_NV_COUNTER_START      (MOES_NV_REGION_START + 0x1000 * 2 * NV_MODULE_NWK_FRAME_COUNT)
+#define MOES_NV_COUNTER_END        (MOES_NV_COUNTER_START + 0x1000 * 2)
+
 /* Telink's APP module reserves 512 bytes for the sector header and 63 eight-
  * byte index records. Payloads start at +0x200. These sizes are part of the
  * on-flash ABI and are verified by the host test against synthetic records
@@ -51,6 +57,7 @@
 #define MOES_NV_INDEX_COUNT        ((MOES_NV_MODULE_INFO_SIZE - 4) / 8)
 
 #define MOES_NV_SECTOR_VALID_CRC   0x7A7A
+#define MOES_NV_SECTOR_READY_CRC   0xFAFA
 #define MOES_NV_ITEM_VALID_SINGLE  0x7A
 #define MOES_NV_ITEM_INVALID       0x50
 #define MOES_NV_HEADER_VALID_CRC   0x7A
@@ -86,19 +93,30 @@ typedef enum {
 } moes_nv_proof_t;
 
 static bool s_ownerWriteNeeded = FALSE;
+static bool s_erased = FALSE;
 
-static bool moes_nvSectorValid(u8 sectorNo)
+/* Sector sectorNo (0 or 1) of the module that starts at `start`. */
+static bool moes_nvSectorValid(u32 start, u8 idName, u8 sectorNo)
 {
 	moes_nv_sector_t sector;
 	u8 crcBytes[2];
 	u8 storedCrc;
 	u32 crc;
 
-	flash_read(MOES_NV_APP_START + (u32)sectorNo * MOES_NV_APP_SECTOR_SIZE,
+	flash_read(start + (u32)sectorNo * MOES_NV_APP_SECTOR_SIZE,
 	           sizeof(sector), (u8 *)&sector);
 
-	if(sector.usedFlag != MOES_NV_SECTOR_VALID_CRC ||
-	   sector.idName != NV_MODULE_APP ||
+	/* Build 45: "ready" counts as well. When a sector is full the SDK copies it
+	 * to the other one, marks the copy ready, marks the full one invalid and
+	 * then the copy valid. If the power goes between the last two, the copy is
+	 * the only one left, complete and still marked ready; nv_init() finishes
+	 * the job (nv_sector_read()). This pass runs before nv_init() and used to
+	 * see no valid sector at all, take the lamp for a stock one and erase every
+	 * setting it had. This module is written at every start, so a run of power
+	 * flickers met that moment sooner or later. */
+	if((sector.usedFlag != MOES_NV_SECTOR_VALID_CRC &&
+	    sector.usedFlag != MOES_NV_SECTOR_READY_CRC) ||
+	   sector.idName != idName ||
 	   (sector.opSect & 0x03) != sectorNo){
 		return FALSE;
 	}
@@ -172,7 +190,7 @@ static moes_nv_proof_t moes_nvOwnershipProof(void)
 	for(u8 sectorNo = 0; sectorNo < MOES_NV_APP_SECTOR_COUNT; sectorNo++){
 		u32 sectorStart = MOES_NV_APP_START + (u32)sectorNo * MOES_NV_APP_SECTOR_SIZE;
 
-		if(!moes_nvSectorValid(sectorNo)){
+		if(!moes_nvSectorValid(MOES_NV_APP_START, NV_MODULE_APP, sectorNo)){
 			continue;
 		}
 
@@ -223,9 +241,11 @@ static moes_nv_proof_t moes_nvOwnershipProof(void)
 void moes_nvHealPreStack(void)
 {
 	moes_nv_proof_t proof;
+	bool keepCounter;
 	u32 addr;
 
 	s_ownerWriteNeeded = FALSE;
+	s_erased = FALSE;
 	proof = moes_nvOwnershipProof();
 
 	if(proof == MOES_NV_PROOF_CURRENT){
@@ -239,15 +259,29 @@ void moes_nvHealPreStack(void)
 		return;
 	}
 
+	/* Build 45: our own lamp after a wipe looks foreign as well, because the wipe
+	 * took the marker with it. The SDK keeps one thing on purpose there, the frame
+	 * counter: a neighbour that still knows this lamp drops everything it says
+	 * until its counter is past the old one. We used to erase that too, and a lamp
+	 * paired again started from zero. Only the restart that ends such a wipe keeps
+	 * it; the settings of the original firmware still go completely. */
+	keepCounter = ((g_moesBootMarkPrev == MOES_RESTART_GESTURE) || (g_moesBootMarkPrev == MOES_RESTART_LEAVE)) &&
+				  (moes_nvSectorValid(MOES_NV_COUNTER_START, NV_MODULE_NWK_FRAME_COUNT, 0) ||
+				   moes_nvSectorValid(MOES_NV_COUNTER_START, NV_MODULE_NWK_FRAME_COUNT, 1));
+
 	/* Foreign NV - a conversion from stock, or a factory-new module. Erase
 	 * before nv_init() ever looks at it, so the NV layer comes up against blank
 	 * flash and its state cannot disagree with the flash. drv_flash feeds the
 	 * watchdog around each erase, so 16 sectors cannot trip it. */
 	for(addr = MOES_NV_REGION_START; addr < MOES_NV_REGION_END; addr += 0x1000){
+		if(keepCounter && (addr >= MOES_NV_COUNTER_START) && (addr < MOES_NV_COUNTER_END)){
+			continue;
+		}
 		flash_erase(addr);
 	}
 
 	s_ownerWriteNeeded = TRUE;
+	s_erased = TRUE;
 }
 
 void moes_nvHealPostStack(void)
@@ -265,6 +299,11 @@ void moes_nvHealPostStack(void)
 	nv_flashWriteNew(1, NV_MODULE_APP, MOES_NV_ITEM_OWNER,
 	                 sizeof(owner), (u8 *)&owner);
 	s_ownerWriteNeeded = FALSE;
+}
+
+bool moes_nvHealErased(void)
+{
+	return s_erased;
 }
 
 #endif  /* MOES_TS0505B */

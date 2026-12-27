@@ -15,6 +15,11 @@ It is deliberately fail-closed in the same spirit as the applicator:
 Usage:
     python3 tools/regen_sdk_patch.py                 # check only, writes nothing
     python3 tools/regen_sdk_patch.py --write
+    python3 tools/regen_sdk_patch.py --write --add platform/chip_8258/rf_drv.h
+                                     # record a file that was not patched before
+The archive and the SDK tree are looked for in build/; --archive and --sdk-root
+name others. Files that differ from the archive without being recorded are an
+error, so an edit cannot be forgotten.
 """
 from __future__ import annotations
 
@@ -37,16 +42,30 @@ def eol_stripped(blob: bytes) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true", help="write the patch and manifest")
+    ap.add_argument("--add", action="append", default=[], metavar="FILE", help="also record this SDK file")
+    ap.add_argument("--archive", type=Path, default=ARCHIVE)
+    ap.add_argument("--sdk-root", type=Path, default=SDK_ROOT)
     a = ap.parse_args()
 
     man = json.loads(MANIFEST.read_text(encoding="utf-8"))
     order = list(parse_unified_patch(MANIFEST.parent / man["patch"]))  # preserve file order
-    z = zipfile.ZipFile(ARCHIVE)
+    z = zipfile.ZipFile(a.archive)
     entries = {n.split("tl_zigbee_sdk/", 1)[1]: n
                for n in z.namelist() if "tl_zigbee_sdk/" in n and not n.endswith("/")}
 
-    if hashlib.sha256(ARCHIVE.read_bytes()).hexdigest() != man["sdk_archive_sha256"]:
+    if hashlib.sha256(a.archive.read_bytes()).hexdigest() != man["sdk_archive_sha256"]:
         print("FAIL: pinned SDK archive hash does not match the manifest", file=sys.stderr)
+        return 1
+
+    for rel in a.add:
+        if rel not in order:
+            order.append(rel)
+            man["files"][rel] = {"pristine_sha256": hashlib.sha256(z.read(entries[rel])).hexdigest()}
+    changed = [rel for rel, name in entries.items()
+               if rel not in order and rel.endswith((".c", ".h", ".S", ".link", ".cfg"))
+               and (a.sdk_root / rel).is_file() and (a.sdk_root / rel).read_bytes() != z.read(name)]
+    if changed:
+        print("FAIL: changed but not recorded (use --add): " + ", ".join(sorted(changed)), file=sys.stderr)
         return 1
 
     pristine: dict[str, bytes] = {}
@@ -58,7 +77,7 @@ def main() -> int:
             print(f"FAIL: {rel} in the archive is not the recorded pristine file", file=sys.stderr)
             return 1
         pristine[rel] = blob
-        cur = (SDK_ROOT / rel).read_bytes()
+        cur = (a.sdk_root / rel).read_bytes()
         diff = list(difflib.unified_diff(
             eol_stripped(blob), eol_stripped(cur),
             fromfile=f"a/tl_zigbee_sdk/{rel}", tofile=f"b/tl_zigbee_sdk/{rel}",
@@ -75,7 +94,7 @@ def main() -> int:
         parsed = parse_unified_patch(tmp)
         for rel in order:
             produced = apply_hunks(pristine[rel], parsed[rel], rel)
-            actual = (SDK_ROOT / rel).read_bytes()
+            actual = (a.sdk_root / rel).read_bytes()
             if produced != actual:
                 print(f"FAIL: round-trip mismatch for {rel} - patch does not reproduce the tree",
                       file=sys.stderr)

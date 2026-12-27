@@ -37,10 +37,11 @@ ELSE()
     SET(MOES_BENCH_SELFTEST_VALUE 0)
 ENDIF()
 
-# The TS0505B depends on five SDK fixes for NV placement, IEEE preservation,
-# bounded MSPI waits, and OTA commit/erase safety. Refuse a hand-edited or
-# unpatched SDK at configure time, before any object is compiled. Other legacy
-# board targets retain their upstream SDK behaviour.
+# The TS0505B depends on SDK changes for NV placement, IEEE preservation,
+# bounded MSPI waits, OTA commit/erase safety and the page-at-a-time update
+# client (sdk_patches/). Refuse a hand-edited or unpatched SDK at configure
+# time, before any object is compiled. Other legacy board targets retain their
+# upstream SDK behaviour.
 IF(DEVICE_VARIANT STREQUAL "TS0505B")
     EXECUTE_PROCESS(
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/apply_sdk_patches.py"

@@ -4,10 +4,10 @@
  * @brief   5-channel extended-colour output stage for the Moes TS0505B
  * (RGBCW). Replaces the upstream RGB-xor-CCT control layer: both colour
  * modes live side by side and the ZCL colourMode attribute decides which
- * drives the output. Pin assignment, active levels, PWM frequency and
- * white-balance trim come from the factory JSON block at boot (fallback
- * to compiled defaults). The effect engine writes the same output stage
- * through moes_outSet().
+ * drives the output. A colour is mixed from the coloured LEDs and the two
+ * white ones (moes_color.c), which are far stronger. Pins, active levels and
+ * PWM frequency are the board's, from device_config/light_ts0505b.h. The
+ * effect engine writes to the same output stage.
  *
  * @date    2026 (original: Zigbee Group / doctor64, Apache-2.0)
  *******************************************************************************************************/
@@ -51,27 +51,28 @@ typedef struct {
 	u8  activeLow;
 } moes_chan_t;
 
-static moes_chan_t moes_chan[5];   /* index: 0=R 1=G 2=B 3=CW 4=WW */
+static moes_chan_t moes_chan[MOES_CHANNELS];   /* index: 0=R 1=G 2=B 3=CW 4=WW */
 static u16 moes_pwmMaxTick = PMW_MAX_TICK;
-/* Build 42: 256 = no tail. Set only for the duration of one moes_outSet256()
- * by moes_outSetTail256(), which the extinction path calls with the 8.8 level
- * below one whole ZCL level. */
-static u16 moes_tailScale256 = 256;
-/* Set while light_fresh() stops a running effect. lightFx_stop()
- * would otherwise call light_adjust() -> tuyaLight_colorInit(), which resets
- * the same colorInfo transition state the outer ZCL colour handler has just
- * populated. Skipping that re-init keeps the requested fade intact. */
+/* What the five LEDs run at now: after the curve, before the active level. */
+static u16 moes_drive[MOES_CHANNELS];
+/* A crossfade: what the LEDs ran at when it began, the lamp's brightness of that
+ * moment, and how much of it still shows (0 = none, 4096 = nothing else). */
+static u16 moes_mixFrom[MOES_CHANNELS];
+static u16 moes_mixBright;
+static u16 moes_mixShare;
+/* Set while light_fresh() stops a running effect: it draws the lamp itself, so
+ * the light_adjust() at the end of lightFx_stop() has nothing to do. */
 static bool lightFreshStopFx = FALSE;
 
 /**********************************************************************
  * FUNCTIONS
  */
 
-extern void tuyaLight_updateOnOff(void);
 extern void tuyaLight_updateLevel(void);
 extern void tuyaLight_updateColor(void);
 
-extern void tuyaLight_onOffInit(void);
+static u16 light_level256(u8 level);
+
 extern void tuyaLight_levelInit(void);
 extern void tuyaLight_colorInit(void);
 
@@ -114,21 +115,6 @@ static bool moes_chanInit(moes_chan_t *ch, u8 modulePin, u8 activeLevel,
 	ch->pwmMux = defMux;
 	ch->activeLow = defActiveLow;
 	return FALSE;
-}
-
-/*********************************************************************
- * @fn      moes_duty256
- *
- * @brief   Wide-domain input -> PWM duty with active-level inversion.
- *
- *          Build 38: the inversion happens in the wide domain so it cannot
- *          re-quantize what the curve just produced. The u8 version also had
- *          to scale by PWM_FULL_DUTYCYCLE to survive pwmSetDuty()'s divisor;
- *          nothing in the wide path needs that, so an earlier /2 bug of the
- *          same family cannot recur.
- */
-static u32 moes_duty256(moes_chan_t *ch, u32 v256){
-	return moes_dimInvert256(v256, ch->activeLow);
 }
 
 /* Stock's brightness curve.
@@ -183,59 +169,205 @@ static void pwmSetDuty256(u8 ch, u32 v256)
 }
 
 /*********************************************************************
- * @fn      moes_outSet256
+ * @fn      moes_outDrive
  *
- * @brief   The single 5-channel output point, in the wide domain. Each
- *          argument is an 0..255 channel level carried in 8.8 fixed point,
- *          i.e. 0..MOES_DIM_MAX256. Gamma and white-balance trim are applied
- *          here, both without an intermediate u8.
+ * @brief   The one place that writes the LEDs. Each value is a drive in 8.8,
+ *          0..MOES_DIM_MAX256, with the brightness curve already in it.
+ *          Active-low channels are turned round here, in the wide domain, so
+ *          that costs no precision.
  */
-void moes_outSet256(u16 r, u16 g, u16 b, u16 cw, u16 ww)
+void moes_outDrive(const u16 drive[MOES_CHANNELS])
 {
-	u32 r32 = r;
-	u32 g32 = g;
-	u32 b32 = b;
-
-	/* white-balance trim on the RGB channels (stock gmwr/gmwg/gmwb) */
-	if(g_moesCfg.valid){
-		r32 = (r32 * g_moesCfg.gmwr) / 100;
-		g32 = (g32 * g_moesCfg.gmwg) / 100;
-		b32 = (b32 * g_moesCfg.gmwb) / 100;
+	for(u8 i = 0; i < MOES_CHANNELS; i++){
+		moes_drive[i] = drive[i];
+		pwmSetDuty256(moes_chan[i].pwmChannel, moes_dimInvert256(drive[i], moes_chan[i].activeLow));
 	}
-
-	pwmSetDuty256(moes_chan[0].pwmChannel, moes_duty256(&moes_chan[0], moes_dimTail256(moes_dimCurve256(r32), moes_tailScale256)));
-	pwmSetDuty256(moes_chan[1].pwmChannel, moes_duty256(&moes_chan[1], moes_dimTail256(moes_dimCurve256(g32), moes_tailScale256)));
-	pwmSetDuty256(moes_chan[2].pwmChannel, moes_duty256(&moes_chan[2], moes_dimTail256(moes_dimCurve256(b32), moes_tailScale256)));
-	pwmSetDuty256(moes_chan[3].pwmChannel, moes_duty256(&moes_chan[3], moes_dimTail256(moes_dimCurve256(cw), moes_tailScale256)));
-	pwmSetDuty256(moes_chan[4].pwmChannel, moes_duty256(&moes_chan[4], moes_dimTail256(moes_dimCurve256(ww), moes_tailScale256)));
 }
 
 /*********************************************************************
- * @fn      moes_outSetTail256
+ * @fn      moes_driveColour
  *
- * @brief   Build 42. Render a channel set with the extinction tail applied:
- *          the curved values are scaled by level256/256 when level256 is
- *          below one whole ZCL level. Callers pass the LEVEL-1 rendering's
- *          channel values, so the output ramps from exactly level 1 to
- *          exactly black. Identity when level256 >= 256.
+ * @brief   One colour at a brightness, hue, saturation and level all in 8.8,
+ *          with all five LEDs: as bright as the lamp can make that colour.
+ *
+ *          Build 45: the curve belongs to the brightness, not to each LED. It
+ *          lifts whatever is lit to at least 1 % of full power, and on its own
+ *          LED that turned a hint of green in a dim red into a third of it.
+ *          Now a colour keeps its tint at every brightness.
  */
-void moes_outSetTail256(u16 r, u16 g, u16 b, u16 cw, u16 ww, u16 level256)
+void moes_driveColour(u16 drive[MOES_CHANNELS], u16 hue256, u16 sat256, u16 level256)
 {
-	moes_tailScale256 = (level256 < 256u) ? level256 : 256u;
-	moes_outSet256(r, g, b, cw, ww);
-	moes_tailScale256 = 256u;
+	u32 bright = moes_dimBright256(level256);
+	u16 share[MOES_CHANNELS];
+
+	moes_colourShares(hue256, sat256, share);
+	for(u8 i = 0; i < MOES_CHANNELS; i++){
+		drive[i] = (u16)(((u32)share[i] * bright) / MOES_DIM_MAX256);
+	}
+}
+
+/*********************************************************************
+ * @fn      moes_driveRgb
+ *
+ * @brief   The same with the three coloured LEDs alone, equally strong for white.
+ *          How shows have always been drawn, and still are unless they ask for
+ *          the other: their looks were balanced by eye against each other.
+ */
+void moes_driveRgb(u16 drive[MOES_CHANNELS], u16 hue256, u16 sat256, u16 level256)
+{
+	u32 bright = moes_dimBright256(level256);
+	u16 rgb[3];
+
+	moes_hsvToRgb256(hue256, sat256, MOES_DIM_MAX256, rgb);
+	for(u8 i = 0; i < 3; i++){
+		drive[i] = (u16)(((u32)rgb[i] * bright) / MOES_DIM_MAX256);
+	}
+	drive[3] = 0;
+	drive[4] = 0;
+}
+
+/*********************************************************************
+ * @fn      moes_driveMix
+ *
+ * @brief   Five LEDs, each at a level of its own (0..255). For the show effects
+ *          that mix coloured and white LEDs.
+ */
+void moes_driveMix(u16 drive[MOES_CHANNELS], u8 r, u8 g, u8 b, u8 cw, u8 ww)
+{
+	drive[0] = (u16)moes_dimCurve256((u32)r << 8);
+	drive[1] = (u16)moes_dimCurve256((u32)g << 8);
+	drive[2] = (u16)moes_dimCurve256((u32)b << 8);
+	drive[3] = (u16)moes_dimCurve256((u32)cw << 8);
+	drive[4] = (u16)moes_dimCurve256((u32)ww << 8);
 }
 
 /*********************************************************************
  * @fn      moes_outSet
  *
- * @brief   u8 entry point, unchanged for every existing caller - the
- *          light-show engine included. Widening is exact: 255 maps to
- *          MOES_DIM_MAX256, so full scale stays full scale.
+ * @brief   Five levels, 0..255, straight to the LEDs. All zero is black.
  */
 void moes_outSet(u8 r, u8 g, u8 b, u8 cw, u8 ww)
 {
-	moes_outSet256((u16)r << 8, (u16)g << 8, (u16)b << 8, (u16)cw << 8, (u16)ww << 8);
+	u16 drive[MOES_CHANNELS];
+
+	moes_driveMix(drive, r, g, b, cw, ww);
+	moes_outDrive(drive);
+}
+
+/*********************************************************************
+ * The even brightness scale. See tuyaLightCtrl.h and moes_dim.c.
+ */
+u8 g_moesCurve = MOES_CURVE_DEFAULT;
+static u8 lightCurve = MOES_CURVE_DEFAULT;
+
+bool light_even(void)
+{
+	return lightCurve == MOES_CURVE_EVEN;
+}
+
+void light_curveSet(u8 curve)
+{
+	if(curve > MOES_CURVE_EVEN){
+		curve = lightCurve;					/* no such thing: as it was */
+	}
+	g_moesCurve = curve;
+	if(curve != lightCurve){
+		/* A fade is planned on the old scale: be where it was going first. */
+		tuyaLight_levelTransitionCancel();
+		tuyaLight_colorTransitionCancel();
+		lightCurve = curve;
+	}
+}
+
+/* The light of the lamp's own colours at a level, as a drive of a coloured LED. */
+static u32 light_bright256(u16 level256)
+{
+	return light_even() ? moes_dimEven256(level256) : moes_dimBright256(level256);
+}
+
+u16 light_stockOf256(u16 level256, bool white)
+{
+	u32 light;
+
+	if(!light_even()){
+		return level256;
+	}
+	light = moes_dimEven256(level256);
+	return (u16)moes_dimStock256(white ? moes_dimWhiteDrive256(light) : light);
+}
+
+/* Give a set of drives num / den of its light. */
+static void light_scale(u16 drive[MOES_CHANNELS], u32 num, u32 den)
+{
+	u32 white = (u32)drive[3] + drive[4];
+	u32 whiteTo = 0;
+	bool even = light_even();
+
+	if(even){
+		/* The white LEDs give less light for more power the brighter they are.
+		 * The two share one supply, so it is their sum that counts. */
+		u32 half = ((moes_dimWhiteLight256(white) / 2u) * num) / den;
+
+		whiteTo = moes_dimWhiteDrive256((half > MOES_DIM_LIGHT_MAX256 / 2u) ? MOES_DIM_LIGHT_MAX256 : half * 2u);
+	}
+	for(u8 i = 0; i < MOES_CHANNELS; i++){
+		u32 to = drive[i];
+
+		if((i < 3) || !even){
+			to = (to * num) / den;
+		}else if(to){
+			/* Not zero, so neither is `white`: a division by zero hangs this CPU. */
+			to = (whiteTo > 0xFFFFu) ? (to * (whiteTo / 2u)) / ((white + 1u) / 2u) : (to * whiteTo) / white;
+		}
+		drive[i] = (u16)((to > MOES_DIM_MAX256) ? MOES_DIM_MAX256 : to);
+	}
+}
+
+/*********************************************************************
+ * @fn      light_mixStart
+ *
+ * @brief   See tuyaLightCtrl.h.
+ */
+void light_mixStart(void)
+{
+	u8 level = 0;
+
+#ifdef ZCL_LEVEL_CTRL
+	zcl_levelAttr_t *pLevel = zcl_levelAttrGet();
+	level = pLevel->curLevel;
+#endif
+	memcpy((u8 *)moes_mixFrom, (u8 *)moes_drive, sizeof(moes_mixFrom));
+	moes_mixBright = (u16)light_bright256(light_level256(level));
+}
+
+void light_mixShare(u16 left, u16 total)
+{
+	moes_mixShare = total ? (u16)(((u32)left << 12) / total) : 0;
+}
+
+/*********************************************************************
+ * @fn      light_outOwn
+ *
+ * @brief   The lamp's own colour to the LEDs, with what is left of the colour it
+ *          is fading away from. That one follows the brightness too, so a lamp
+ *          can change colour and brightness at the same time.
+ *
+ * @param   bright   the brightness `drive` was made for, on the curve
+ */
+static void light_outOwn(u16 drive[MOES_CHANNELS], u32 bright)
+{
+	if(moes_mixShare && moes_mixBright){
+		u16 from[MOES_CHANNELS];
+
+		memcpy((u8 *)from, (u8 *)moes_mixFrom, sizeof(from));
+		light_scale(from, bright, moes_mixBright);
+		for(u8 i = 0; i < MOES_CHANNELS; i++){
+			s32 now = (s32)drive[i];
+
+			drive[i] = (u16)(now + (((s32)from[i] - now) * (s32)moes_mixShare) / 4096);
+		}
+	}
+	moes_outDrive(drive);
 }
 
 /*********************************************************************
@@ -270,19 +402,31 @@ void hwLight_init(void)
 /*********************************************************************
  * @fn      hwLight_onOffUpdate
  *
- * @brief   Hard output gate. If an effect is running, an Off command
- *          stops the show first (handled by light_fresh); a blink
- *          (identify) still needs the raw gate, so we keep it direct.
+ * @brief   Make the LEDs dark, or show the lamp's own colour at its own level.
+ *
+ *          Build 45. Until build 44 "on" only started the PWM channels. "Off"
+ *          had written a duty of zero, and starting a channel that runs at zero
+ *          shows nothing, so whatever went dark and back through here alone
+ *          stayed dark: after the join blink, or any identify blink, a lit lamp
+ *          was black while it reported ON (bench lamp, all five duties 0 until
+ *          the next On command). On now always draws.
  */
 void hwLight_onOffUpdate(u8 onOff)
 {
-	if(onOff){
-		for(u8 i = 0; i < 5; i++){
-			drv_pwm_start(moes_chan[i].pwmChannel);
-		}
-	}else{
+	if(!onOff){
 		moes_outSet(0, 0, 0, 0, 0);
+		return;
 	}
+
+	for(u8 i = 0; i < 5; i++){
+		drv_pwm_start(moes_chan[i].pwmChannel);
+	}
+
+#if defined(ZCL_LEVEL_CTRL) && !defined(ZCL_LIGHT_COLOR_CONTROL)
+	tuyaLight_updateLevel();
+#else
+	tuyaLight_updateColor();
+#endif
 }
 
 /*********************************************************************
@@ -295,24 +439,12 @@ void hwLight_levelUpdate(u8 level)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
 
-	/* NOT REACHED on a colour light, verified on hardware 2026-09-01.
-	 *
-	 * The only caller is tuyaLight_updateLevel(), which light_fresh() invokes
-	 * solely in the #else of #ifdef ZCL_LIGHT_COLOR_CONTROL. That symbol is
-	 * defined for the TS0505B, so this function has no caller here; the render
-	 * path is tuyaLight_updateColor() -> hwLight_colorUpdate_*().
-	 *
-	 * Recorded because build 35 briefly added an on/off guard here on the
-	 * theory that a scene stored OFF came back lit and that a group level ramp
-	 * woke dark fixtures. Both were tested on real fixtures against unpatched
-	 * neighbours and neither reproduced - because light_fresh() applies
-	 * tuyaLight_updateOnOff() LAST, so an off lamp is re-zeroed after any
-	 * level or colour work. Do not re-add a guard here expecting a behaviour
-	 * change; fix the reachable render path instead. */
+	/* Not reached on a colour light: light_draw() goes through
+	 * tuyaLight_updateColor() when ZCL_LIGHT_COLOR_CONTROL is defined. */
 	if(pColor->colorMode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS){
 		hwLight_colorUpdate_colorTemperature(pColor->colorTemperatureMireds, level);
 	}else{
-		hwLight_colorUpdate_HSV2RGB(pColor->currentHue, pColor->currentSaturation, level);
+		hwLight_colorUpdate_hueSat256((u16)pColor->currentHue << 8, (u16)pColor->currentSaturation << 8, level);
 	}
 }
 
@@ -337,134 +469,110 @@ void temperatureToCW256(u16 temperatureMireds, u16 level256, u16 *C256, u16 *W25
 }
 
 /*********************************************************************
+ * @fn      moes_driveWhite
+ *
+ * @brief   The two white LEDs at a colour temperature and a brightness in 8.8.
+ */
+void moes_driveWhite(u16 drive[MOES_CHANNELS], u16 mireds, u16 level256)
+{
+	/* Build 42. Below one whole ZCL level - reached only by a fade to or from
+	 * black - draw level 1 and scale that. Splitting the fraction itself hands
+	 * the warm LEDs next to nothing, the curve's 1 % floor then holds the light
+	 * at 5.7 % of full for the last second of the fade, and it ends in a cut.
+	 * Measured, see moes_dim.c. */
+	u16 whole256 = (level256 < 256u) ? 256u : level256;
+	u16 C256 = 0;
+	u16 W256 = 0;
+
+	temperatureToCW256(mireds, whole256, &C256, &W256);
+	drive[0] = 0;
+	drive[1] = 0;
+	drive[2] = 0;
+	drive[3] = (u16)moes_dimTail256(moes_dimCurve256(C256), level256);
+	drive[4] = (u16)moes_dimTail256(moes_dimCurve256(W256), level256);
+}
+
+/*********************************************************************
+ * @fn      light_level256
+ *
+ * @brief   The level to draw at, in 8.8. Build 38: during a fade this carries
+ *          the fraction, the difference between ~50 and ~250 different outputs
+ *          over 5 seconds. tuyaLight_levelWiden() falls back to the plain value
+ *          when the two are more than a level apart, so whoever writes curLevel
+ *          directly cannot leave an old fraction on the LEDs.
+ */
+static u16 light_level256(u8 level)
+{
+	/* Upstream clamped every level below 0x0A up to 0x0A, so ZCL levels 1-9 all
+	 * rendered identically at 10. Honour the ZCL minimum instead; level 0 is Off
+	 * and is handled by the on/off path. */
+	if(level < ZCL_LEVEL_ATTR_MIN_LEVEL){ level = ZCL_LEVEL_ATTR_MIN_LEVEL; }
+
+#ifdef ZCL_LEVEL_CTRL
+	return tuyaLight_levelWiden(level);
+#else
+	return ((u16)level) << 8;
+#endif
+}
+
+/*********************************************************************
  * @fn      hwLight_colorUpdate_colorTemperature
  */
 void hwLight_colorUpdate_colorTemperature(u16 colorTemperatureMireds, u8 level)
 {
-	u16 C256 = 0;
-	u16 W256 = 0;
-	u16 level256;
+	u16 level256 = light_level256(level);
+	u16 drive[MOES_CHANNELS];
 
-	/* Upstream clamped every level below 0x0A up to 0x0A, so ZCL levels 1-9 all
-	 * rendered identically at 10. That is a real fidelity loss on this fleet:
-	 * porch_lights_night is stored at brightness 3 and was rendering at 10, and
-	 * a light-show fade-out stepped off instead of fading. Honour the ZCL
-	 * minimum instead; level 0 is Off and is handled by the on/off path. */
-	if(level < ZCL_LEVEL_ATTR_MIN_LEVEL){ level = ZCL_LEVEL_ATTR_MIN_LEVEL; }
-
-	/* Build 38: render the live 8.8 level rather than its rounded u8. During a
-	 * transition that is the difference between ~50 and ~250 distinct outputs
-	 * over a 5 s fade. tuyaLight_levelWiden() falls back to the plain attribute
-	 * whenever the two disagree by more than one level, so a scene recall, a
-	 * Tuya datapoint or an effect stop - all of which write curLevel directly -
-	 * can never leave a stale sub-level on the output. */
-#ifdef ZCL_LEVEL_CTRL
-	level256 = tuyaLight_levelWiden(level);
-#else
-	level256 = ((u16)level) << 8;
-#endif
-
-	/* Build 42. Below one whole ZCL level - reached only by a with-on-off
-	 * extinction pacing the output to black - render level 1's split and scale
-	 * it down by the sub-level fraction. Splitting the sub-level value itself
-	 * hands the warm channel a fraction of a level and the curve's brightmin
-	 * floor then holds the light at 5.7% of full for the last second of the
-	 * fade before cutting; measured, see moes_dim.c. */
-	if(level256 < 256u){
-		temperatureToCW256(colorTemperatureMireds, 256u, &C256, &W256);
-		moes_outSetTail256(0, 0, 0, C256, W256, level256);
-		return;
+	if(light_even()){
+		/* one mix, turned down: the tint is the same at every brightness */
+		drive[0] = drive[1] = drive[2] = 0;
+		temperatureToCW256(colorTemperatureMireds, MOES_DIM_MAX256, &drive[3], &drive[4]);
+		light_scale(drive, light_bright256(level256), MOES_DIM_MAX256);
+	}else{
+		moes_driveWhite(drive, colorTemperatureMireds, level256);
 	}
-
-	temperatureToCW256(colorTemperatureMireds, level256, &C256, &W256);
-	moes_outSet256(0, 0, 0, C256, W256);
+	light_outOwn(drive, light_bright256(level256));
 }
 
 /*********************************************************************
- * @fn      hsvToRGB (kept API: upstream integer HSV)
+ * @fn      hwLight_colorUpdate_hueSat256
  */
-void hsvToRGB(u8 hue, u8 saturation, u8 level, u8 *R, u8 *G, u8 *B)
+void hwLight_colorUpdate_hueSat256(u16 hue256, u16 sat256, u8 level)
 {
-	u8 region;
-	u8 remainder;
-	u8 p, q, t;
+	u16 level256 = light_level256(level);
+	u16 drive[MOES_CHANNELS];
 
-	u16 rHue = (u16)hue * 360 / ZCL_COLOR_ATTR_HUE_MAX;
-	u8 rS = saturation;
-	u8 rV = level;
-
-	if(saturation == 0){
-		*R = rV; *G = rV; *B = rV;
-		return;
+	if(light_even()){
+		moes_colourShares(hue256, sat256, drive);
+		light_scale(drive, light_bright256(level256), MOES_DIM_MAX256);
+	}else{
+		moes_driveColour(drive, hue256, sat256, level256);
 	}
-
-	region = (rHue < 360) ? (rHue / 60) : 0;
-	remainder = (rHue - (region * 60)) * 4;
-
-	p = (u8)(((u16)rV * (255 - rS)) >> 8);
-	q = (u8)(((u16)rV * (255 - ((u16)rS * remainder >> 8))) >> 8);
-	t = (u8)(((u16)rV * (255 - ((u16)rS * (255 - remainder) >> 8))) >> 8);
-
-	switch(region){
-	case 0:  *R = rV; *G = t;  *B = p;  break;
-	case 1:  *R = q;  *G = rV; *B = p;  break;
-	case 2:  *R = p;  *G = rV; *B = t;  break;
-	case 3:  *R = p;  *G = q;  *B = rV; break;
-	case 4:  *R = t;  *G = p;  *B = rV; break;
-	default: *R = rV; *G = p;  *B = q;  break;
-	}
+	light_outOwn(drive, light_bright256(level256));
 }
 
 /*********************************************************************
- * @fn      xyToHueSat
+ * @fn      light_draw
  *
- * @brief   Thin wrapper over the standalone, host-tested colour maths in
- *          moes_color.c. The conversion lives there so tools/color_hosttest
- *          executes the same code this firmware runs, rather than a copy.
+ * @brief   Draw what the LEDs should show now, shows aside: the phase of a
+ *          blink while one runs, else the lamp's on/off state. An OFF lamp is
+ *          written once, as black; its colour and level never reach the LEDs.
  */
-void xyToHueSat(u16 x, u16 y, u8 *hue, u8 *saturation)
+static void light_draw(void)
 {
-	/* moes_color.h cannot include the ZCL headers without losing its
-	 * host-testability, so prove here that its scale constants still match the
-	 * ZCL ones the rest of the output stage uses. */
-	STATIC_ASSERT(MOES_COLOR_HUE_MAX == ZCL_COLOR_ATTR_HUE_MAX);
-	STATIC_ASSERT(MOES_COLOR_SAT_MAX == ZCL_COLOR_ATTR_SATURATION_MAX);
+	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
 
-	moes_xyToHueSat(x, y, hue, saturation);
+	hwLight_onOffUpdate(gLightCtx.timerLedEvt ? gLightCtx.sta : pOnOff->onOff);
 }
 
 /*********************************************************************
- * @fn      hwLight_colorUpdate_HSV2RGB
- */
-void hwLight_colorUpdate_HSV2RGB(u8 hue, u8 saturation, u8 level)
-{
-	u8 R = 0, G = 0, B = 0;
-
-	/* Same upstream 0x0A floor as the colour-temperature path; see the comment
-	 * there. Kept symmetric so a dim RGB scene and a dim CCT scene behave the
-	 * same way. */
-	if(level < ZCL_LEVEL_ATTR_MIN_LEVEL){ level = ZCL_LEVEL_ATTR_MIN_LEVEL; }
-
-	hsvToRGB(hue, saturation, level, &R, &G, &B);
-
-#ifdef ZCL_LEVEL_CTRL
-	{
-		/* Build 42: the same extinction tail as the colour-temperature path,
-		 * so a fade to off in colour mode ends at black instead of on the
-		 * brightmin plateau. Level is already clamped to the minimum above, so
-		 * R,G,B here are the level-1 rendering. */
-		u16 level256 = tuyaLight_levelWiden(level);
-		if(level256 < 256u){
-			moes_outSetTail256((u16)R << 8, (u16)G << 8, (u16)B << 8, 0, 0, level256);
-			return;
-		}
-	}
-#endif
-	moes_outSet(R, G, B, 0, 0);
-}
-
-/*********************************************************************
- * @fn      light_adjust / light_fresh
+ * @fn      light_adjust
+ *
+ * @brief   Put the LEDs back on the lamp's own state: at boot, and when a show
+ *          has nothing to show. Build 45: this only draws. It used to go through
+ *          the On command, which cancels a running On-With-Timed-Off, so a lamp
+ *          on a timer stayed on for good when a show ended on it. And it is no
+ *          command: a show that is between two steps goes on.
  */
 void light_adjust(void)
 {
@@ -472,200 +580,117 @@ void light_adjust(void)
 		return;
 	}
 
-#ifdef ZCL_LIGHT_COLOR_CONTROL
-	tuyaLight_colorInit();
-#else
 #ifdef ZCL_LEVEL_CTRL
 	tuyaLight_levelInit();
 #endif
+#ifdef ZCL_LIGHT_COLOR_CONTROL
+	tuyaLight_colorInit();
 #endif
-	tuyaLight_onOffInit();
+	light_draw();
 }
 
+/*********************************************************************
+ * @fn      light_fresh
+ *
+ * @brief   A command, or a step of the fade it started, has changed the lamp:
+ *          show it, and store it when things have come to rest.
+ *
+ *          It takes the LEDs back from a show, unless the show was told to hold
+ *          them (takeover, build 36). Then the show reads the new values on its
+ *          next frame where it follows them, and the lamp lands on them when the
+ *          show ends.
+ */
 void light_fresh(void)
 {
-	/* Re-entry guard. light_adjust() -> tuyaLight_colorInit() ->
-	 * light_applyUpdate() -> light_fresh() is a real cycle when light_adjust()
-	 * runs outside the effect-stop path (boot, or lightFx_stop() from
-	 * the effect command). The effect-stop path below sets lightFreshStopFx so
-	 * lightFx_stop() does not re-enter through light_adjust(), but keep
-	 * the explicit bound for the remaining paths instead of relying on
-	 * statement order in another file. */
-	static u8 inLightFresh = 0;
-
-	if(inLightFresh >= 2){
-		return;
-	}
-
-	inLightFresh++;
-
-	/* Any ZCL-driven update is an explicit user action: it takes the
-	 * output back from a running effect. Stop the effect quietly: the
-	 * transition state in colorInfo belongs to the colour command that is
-	 * being processed, so light_adjust() must not re-init it here.
-	 *
-	 * Build 36: unless the show asked to hold the output (takeover policy 1).
-	 * Then the ZCL attributes have already been updated by the caller and are
-	 * simply not rendered: the effect keeps the LEDs, reads the new values on
-	 * its next frame where it follows them, and the fixture lands on them
-	 * when the effect stops. Persist them as usual. */
-	if(lightFx_active()){
-		if(lightFx_holdsOutput()){
-			gLightCtx.lightAttrsChanged = TRUE;
-			inLightFresh--;
-			return;
-		}
+	if(!lightFx_holdsOutput()){
 		lightFreshStopFx = TRUE;
-		lightFx_stop(TRUE);
+		lightFx_giveWay();
 		lightFreshStopFx = FALSE;
-	}
 
-#ifdef ZCL_LIGHT_COLOR_CONTROL
-	tuyaLight_updateColor();
-#else
-#ifdef ZCL_LEVEL_CTRL
-	tuyaLight_updateLevel();
-#else
-	pwmSetDuty(moes_chan[3].pwmChannel, ZCL_LEVEL_ATTR_MAX_LEVEL * PWM_FULL_DUTYCYCLE);
-#endif
-#endif
-	tuyaLight_updateOnOff();
+		light_draw();
+	}
 
 	gLightCtx.lightAttrsChanged = TRUE;
-
-	inLightFresh--;
 }
 
 /*********************************************************************
- * @fn      light_applyUpdate (upstream, unchanged)
- */
-void light_applyUpdate(u8 *curLevel, u16 *curLevel256, s32 *stepLevel256, u16 *remainingTime, u8 minLevel, u8 maxLevel, bool wrap)
-{
-	if((*stepLevel256 > 0) && ((((s32)*curLevel256 + *stepLevel256) / 256) > maxLevel)){
-		*curLevel256 = (wrap) ? ((u16)minLevel * 256 + ((*curLevel256 + *stepLevel256) - (u16)maxLevel * 256) - 256)
-							  : ((u16)maxLevel * 256);
-	}else if((*stepLevel256 < 0) && ((((s32)*curLevel256 + *stepLevel256) / 256) < minLevel)){
-		*curLevel256 = (wrap) ? ((u16)maxLevel * 256 - ((u16)minLevel * 256 - ((s32)*curLevel256 + *stepLevel256)) + 256)
-							  : ((u16)minLevel * 256);
-	}else{
-		*curLevel256 += *stepLevel256;
-	}
-
-	if(*stepLevel256 > 0){
-		*curLevel = (*curLevel256 + 127) / 256;
-	}else{
-		*curLevel = *curLevel256 / 256;
-	}
-
-	if(*remainingTime == 0){
-		*curLevel256 = ((u16)*curLevel) * 256;
-		*stepLevel256 = 0;
-	}else if(*remainingTime != 0xFFFF){
-		*remainingTime = *remainingTime -1;
-	}
-
-	light_fresh();
-}
-
-void light_applyUpdate_16(u16 *curLevel, u32 *curLevel256, s32 *stepLevel256, u16 *remainingTime, u16 minLevel, u16 maxLevel, bool wrap)
-{
-	if((*stepLevel256 > 0) && ((((s32)*curLevel256 + *stepLevel256) / 256) > maxLevel)){
-		*curLevel256 = (wrap) ? ((u32)minLevel * 256 + ((*curLevel256 + *stepLevel256) - (u32)maxLevel * 256) - 256)
-							  : ((u32)maxLevel * 256);
-	}else if((*stepLevel256 < 0) && ((((s32)*curLevel256 + *stepLevel256) / 256) < minLevel)){
-		*curLevel256 = (wrap) ? ((u32)maxLevel * 256 - ((u32)minLevel * 256 - ((s32)*curLevel256 + *stepLevel256)) + 256)
-							  : ((u32)minLevel * 256);
-	}else{
-		*curLevel256 += *stepLevel256;
-	}
-
-	if(*stepLevel256 > 0){
-		*curLevel = (*curLevel256 + 127) / 256;
-	}else{
-		*curLevel = *curLevel256 / 256;
-	}
-
-	if(*remainingTime == 0){
-		*curLevel256 = ((u32)*curLevel) * 256;
-		*stepLevel256 = 0;
-	}else if(*remainingTime != 0xFFFF){
-		*remainingTime = *remainingTime -1;
-	}
-
-	light_fresh();
-}
-
-/*********************************************************************
- * @fn      light_blink (upstream, unchanged apart from NULL-safe LEDs)
+ * Blinks (join, leave, identify).
+ *
+ * Build 45. A blink is an overlay: it decides whether the LEDs are dark or lit
+ * right now and changes nothing else. gLightCtx.oriSta says which of the two
+ * came first and nothing more; when a blink ends, the lamp is drawn from its
+ * on/off state at THAT moment, which may have changed meanwhile.
+ *
+ * moes-ota/test-blink-bug.sh compiles these functions and hwLight_onOffUpdate()
+ * against a pretend LED: keep their signatures.
  */
 s32 light_blink_TimerEvtCb(void *arg)
 {
-	u32 interval = 0;
+	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
 
-	if(gLightCtx.sta == gLightCtx.oriSta){
-		if(gLightCtx.times){
-			gLightCtx.times--;
-			if(gLightCtx.times <= 0){
-				if(gLightCtx.oriSta){
-					hwLight_onOffUpdate(ZCL_CMD_ONOFF_ON);
-				}else{
-					hwLight_onOffUpdate(ZCL_CMD_ONOFF_OFF);
-				}
-
-				gLightCtx.timerLedEvt = NULL;
-				return -1;
-			}
+	/* Back at the first phase: one blink is done. 0xFF runs until stopped. */
+	if((gLightCtx.sta == gLightCtx.oriSta) && (gLightCtx.times != 0xFF)){
+		gLightCtx.times--;
+		if(gLightCtx.times == 0){
+			gLightCtx.timerLedEvt = NULL;
+			hwLight_onOffUpdate(pOnOff->onOff);
+			return -1;
 		}
 	}
 
 	gLightCtx.sta = !gLightCtx.sta;
-	if(gLightCtx.sta){
-		hwLight_onOffUpdate(ZCL_CMD_ONOFF_ON);
-		interval = gLightCtx.ledOnTime;
-	}else{
-		hwLight_onOffUpdate(ZCL_CMD_ONOFF_OFF);
-		interval = gLightCtx.ledOffTime;
-	}
+	hwLight_onOffUpdate(gLightCtx.sta);
 
-	return interval;
+	return gLightCtx.sta ? gLightCtx.ledOnTime : gLightCtx.ledOffTime;
 }
 
 void light_blink_start(u8 times, u16 ledOnTime, u16 ledOffTime)
 {
-	u32 interval = 0;
-	zcl_onOffAttr_t *pOnoff = zcl_onoffAttrGet();
+	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
 
-	gLightCtx.oriSta = pOnoff->onOff;
-	gLightCtx.times = times;
-
-	if(!gLightCtx.timerLedEvt){
-		if(gLightCtx.oriSta){
-			hwLight_onOffUpdate(ZCL_CMD_ONOFF_OFF);
-			gLightCtx.sta = 0;
-			interval = ledOffTime;
-		}else{
-			hwLight_onOffUpdate(ZCL_CMD_ONOFF_ON);
-			gLightCtx.sta = 1;
-			interval = ledOnTime;
-		}
-		gLightCtx.ledOnTime = ledOnTime;
-		gLightCtx.ledOffTime = ledOffTime;
-
-		gLightCtx.timerLedEvt = TL_ZB_TIMER_SCHEDULE(light_blink_TimerEvtCb, NULL, interval);
+	if(times == 0){
+		return;
 	}
+	if(gLightCtx.timerLedEvt){
+		TL_ZB_TIMER_CANCEL(&gLightCtx.timerLedEvt);
+	}
+
+	gLightCtx.oriSta = pOnOff->onOff ? 1 : 0;
+	gLightCtx.sta = !gLightCtx.oriSta;
+	gLightCtx.times = times;
+	gLightCtx.ledOnTime = ledOnTime;
+	gLightCtx.ledOffTime = ledOffTime;
+
+	gLightCtx.timerLedEvt = TL_ZB_TIMER_SCHEDULE(light_blink_TimerEvtCb, NULL,
+												 gLightCtx.sta ? ledOnTime : ledOffTime);
+
+	/* Without a timer nothing would end the blink: show the real state. */
+	hwLight_onOffUpdate(gLightCtx.timerLedEvt ? gLightCtx.sta : pOnOff->onOff);
 }
 
 void light_blink_stop(void)
 {
+	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
+
 	if(gLightCtx.timerLedEvt){
 		TL_ZB_TIMER_CANCEL(&gLightCtx.timerLedEvt);
+		hwLight_onOffUpdate(pOnOff->onOff);
+	}
+}
 
-		gLightCtx.times = 0;
-		if(gLightCtx.oriSta){
-			hwLight_onOffUpdate(ZCL_CMD_ONOFF_ON);
-		}else{
-			hwLight_onOffUpdate(ZCL_CMD_ONOFF_OFF);
-		}
+/* End a blink without drawing: the caller is about to. */
+void light_blink_cancel(void)
+{
+	if(gLightCtx.timerLedEvt){
+		TL_ZB_TIMER_CANCEL(&gLightCtx.timerLedEvt);
+	}
+}
+
+/* A blink asked for from outside. A running show keeps the LEDs. */
+void light_blink_request(u8 times, u16 ledOnTime, u16 ledOffTime)
+{
+	if(!lightFx_active()){
+		light_blink_start(times, ledOnTime, ledOffTime);
 	}
 }
 

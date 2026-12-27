@@ -25,6 +25,12 @@ installed over the air, keeps the stock Tuya bootloader, and preserves the
 fixture's identity so zigbee2mqtt and Home Assistant see the same device
 afterwards.
 
+**Current release: [build 48](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b48)**
+(2026-12-26). New in it, in full [below](#build-48-everything-new-since-build-44):
+updates over the air in a minute and a half, a brightness slider that works from
+1 to 100 %, brighter colours, light shows with white strobes, draws, a dimmer and
+64 steps, a lamp that finds its own way back to the hub, and health numbers.
+
 ### What it looks like
 
 Both clips are one bench fixture running the on-device light-show engine. The
@@ -76,8 +82,16 @@ What you can control, all of it readable back from the device:
 | `light_show_duration` | run for N milliseconds, then stop |
 | `light_show_density` | how much of a `burst` is sparks |
 | `light_show_cue` | several of the above plus a delay, in one atomic frame |
-| `light_show_cue_list` / `_cue_run` | up to 32 timed steps, uploaded (7 per frame) and then played by the chip at 50 fps |
+| `light_show_cue_list` / `_cue_run` | up to 64 timed steps (32 until build 44), uploaded (7 per frame) and then played by the chip at 50 fps |
 | `light_show_cue_save` / `_cue_recall` / `_cue_slots` | shows **stored in flash on the chip**, four slots; slot 0 comes back at power-up; recall + run is one frame (build 43) |
+| `light_show_strobe` | a white strobe over whatever the show draws, which runs on underneath (build 45) |
+| `draw` in a step, `seed` with the start | the fixtures work out among themselves who strobes: exactly as many as asked for, different every run, no messages (build 45) |
+| `light_show_dimmer` | scales everything a show draws; 0 is an unseen rehearsal (build 45) |
+| `light_show_color_fade` | show colours fade instead of jumping (build 45) |
+| `light_show_style` | keep `chase`, `color_step`, `snow` and `wave` on the show's hue, and/or use the white LEDs for show colours too (build 45) |
+| `cue_run: join` with `position` | a fixture that missed the start comes in at the right second (build 45) |
+| `light_show_cue_crc` / `_slot_crcs` | checksums: is this the show it should be? (build 45) |
+| `light_show_error` | why the fixture refused the last message (build 45) |
 
 Four of those are worth calling out:
 
@@ -86,7 +100,7 @@ Four of those are worth calling out:
   group frame (`{"light_show_cue": {"cue_recall": 2, "cue_run": "run"}}`)
   recalls and starts a stored show on every fixture at once. Uploading is a
   one-time cost per show, not a pre-show ritual. (Build 43.)
-* **A cue list moves choreography off the network.** Upload up to 32 timed
+* **A cue list moves choreography off the network.** Upload up to 64 timed
   steps, trigger them with one frame, and the chip plays the sequence itself.
   A thirty-second show stops being dozens of frames fighting for airtime.
 * **Deferred execution makes group sync tight.** A frame carrying a delay is
@@ -110,9 +124,10 @@ Full reference: [docs/light_show.md](docs/light_show.md).
   nothing else.
 * **The full colour-temperature range**, with a linear map across it, so a
   converted fixture matches a stock one in the same room.
-* **Stock's brightness curve.** Squaring the level, which looked right at full
-  brightness, was five times too dim at the bottom of the dial where a
-  downlight actually lives.
+* **Stock's brightness curve, or an even one.** Out of the box a level gives the
+  same light as on a stock fixture. Since build 48 a setting switches a fixture
+  to an `even` scale, where the slider works over its whole length
+  ([below](#everyday-light)).
 * **The bottom of the dimming range works.** Levels 1 to 9 no longer all render
   identically, and the fade is smooth: level and colour ramps tick every 20 ms
   through an 8.8 fixed-point render chain (250 distinct outputs in a 5 s fade
@@ -137,9 +152,13 @@ Full reference: [docs/light_show.md](docs/light_show.md).
 Every item here exists because something failed in a ceiling, where the only
 way in is over the air.
 
-* **Rescue mode.** Consecutive failed boots are counted; a fixture that keeps
-  failing comes up doing nothing but joining the network and serving the OTA
-  cluster, so a bad application build is recoverable without a ladder.
+* **It always comes up complete, and asks for help when it cannot stay up.**
+  Starts that did not last a minute are counted; after six in a row the fixture
+  asks for an update every few minutes instead of every six hours. (Until build
+  17 it came up stripped down instead, which once held a healthy one hostage.)
+* **It finds its own way back to the hub** when it is no longer heard (build 47),
+  and tells why it restarted, was wiped or lost messages (build 45); see
+  [below](#build-48-everything-new-since-build-44).
 * **A boot watchdog** sized for the long unjoined boot phases, tightening to
   the stock interval only once the fixture is up and settled.
 * **NV self-heal.** Inherited stock NV wedges the stack; it is classified and
@@ -175,13 +194,19 @@ the firmware is deliberately *not* committed to this repository, because a
 rebuild of identical sources differs in its embedded date code and CRC and
 would stop matching what is actually deployed.
 
-Each release carries both containers and a `SHA256SUMS`. Download and verify
-before you flash anything:
+Each release carries its images and a `SHA256SUMS`. Download and verify before
+you flash anything:
 
 ```sh
-gh release download --repo s0meguy1/tuyaZigbee --pattern '*'
+gh release download b48 --repo s0meguy1/tuyaZigbee --pattern '*'
 sha256sum -c SHA256SUMS
 ```
+
+**Build 48 comes as an update only**, for a fixture that already runs this
+firmware. No stock fixture has been converted with it, and that first step is the
+one that can brick something. The last CONVERT image that stock fixtures here
+really took is [build 40's](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b40):
+convert with that, then update to 44 and to 48.
 
 Or without `gh`, grab the assets from the release page and check them the same
 way. **Verify the sha256 at both ends** — the machine you downloaded to and the
@@ -198,7 +223,8 @@ is here and the release is only a convenience.
 install by the firmware's own build stamp and gating the run on the first
 fixture. Its README lists what it needs (zigbee2mqtt 2.x, an MQTT client and
 the zigbee2mqtt log on the machine you run it from, an http server for the
-image). Custom-to-custom only.
+image). Custom-to-custom only. It asks for the fast transfer described under
+[Updates in a minute and a half](#updates-in-a-minute-and-a-half).
 
 #### Newer units may not be convertible over the air
 
@@ -228,6 +254,9 @@ mesh. Deliver it by explicit per-device URL:
 topic:   zigbee2mqtt/bridge/request/device/ota_update/update
 payload: {"id": "<ieee>", "url": "http://<host>:<port>/<file>.zigbee"}
 ```
+
+For a custom-to-custom update add `"image_block_response_delay": 1`: it is the
+difference between two minutes and twenty-five.
 
 `ota_update/check` does not honour `url` and will fail against your configured
 index — use `update` directly. Serve over plain HTTP from a host Zigbee2MQTT can
@@ -271,6 +300,162 @@ Full procedure — including the SWire backup that is the only thing making this
 reversible — is in
 [docs/moes_ts0505b_conversion.md](docs/moes_ts0505b_conversion.md).
 
+### Build 48: everything new since build 44
+
+Builds 45 to 47 were steps on the bench; build 48 is what went onto the whole
+house, and it is meant to stay there for a long time. Hardware, bootloader and
+settings are the same as before: an update keeps network, groups, scenes and
+stored shows, and nothing has to be paired or uploaded again.
+
+#### Updates in a minute and a half
+
+| running on the fixture | pause between blocks (zigbee2mqtt) | time for one update |
+|---|---|---|
+| stock, during a conversion | 250 ms, the default | 35 to 85 min ([one of them analysed](OTA_SPEED_ANALYSIS.md): 54 min, 62 bytes/s) |
+| up to build 44 | 250 ms, the default | about 25 min (30 fixtures, 21 to 61) |
+| up to build 44 | 1 ms | 174 to 341 s, median 213 s, about 1,070 bytes/s (48 fixtures) |
+| **build 45 and later** | **1 ms** | **97 s, about 2,350 bytes/s** (228 KB) |
+
+Two things did it, and it takes both:
+
+* **On the hub:** `"image_block_response_delay": 1` in the update request.
+  zigbee2mqtt's documentation gives 50 ms as the minimum; 2.14 takes 1. A `0` does
+  *not* work, it counts as "not set" and gives the default of 250 ms.
+* **In the fixture (build 45):** it asks for a whole page of 32 blocks at once (ZCL
+  Image Page Request) instead of one block at a time, which cost a round trip of
+  45 to 60 ms for every 48 bytes. Blocks may come in any order; a missing one is
+  asked for by itself, so a lost block costs one round trip where it used to cost
+  five seconds. With a hub that does not know pages it goes back to single blocks.
+
+```
+topic:   zigbee2mqtt/bridge/request/device/ota_update/update
+payload: {"id": "<ieee>", "url": "http://<host>:<port>/<file>.zigbee", "image_block_response_delay": 1}
+```
+
+Still one fixture at a time. Three faults that could block every further update
+until the next power cut are gone as well: a late answer that stopped the
+installation, finding the network again in the middle of a download, and a bad
+image that the fixture took for a finished one. An update no longer switches on a
+fixture that was off.
+
+#### Everyday light
+
+* **A brightness slider that works over its whole length.** The LEDs give nearly
+  all their light at a third of their power, so on the stock scale a quarter of
+  the slider is already 71 % of the light and the lowest level 8 %. The new
+  setting `brightness_curve: even` makes equal steps look equal, from 0.9 % of the
+  light at level 1 to all of it at 254. Measured on a white of 245 mireds:
+
+  | slider | 1 % | 5 % | 10 % | 25 % | 50 % | 75 % | 100 % |
+  |---|---|---|---|---|---|---|---|
+  | `stock` (the default) | 8 % | 19 % | 31 % | 71 % | 91 % | 95 % | 100 % |
+  | `even` | 1 % | 2 % | 3 % | 9 % | 27 % | 54 % | 100 % |
+
+  It is stored like the other settings, which outlast power cuts and updates. Give it to a whole room at once, and
+  convert your automations' levels with it: 51 on `stock` looks like 200 on `even`,
+  127 like 242. Light shows look the same on both.
+* **Turning on starts from dark**, whatever brightness is stored; no flash of the
+  old level before the fade.
+* **A plain On returns to the last brightness**, also after a fade to off. That
+  used to leave the fixture "on" at nothing, so a wall switch bound straight to it
+  could not work without a hub. A brightness or colour sent to a fixture that is
+  off is remembered for its next On.
+* **A fixture that says ON is lit.** The blink after joining and the identify blink
+  could leave a lit one dark while it went on reporting ON.
+* **Soft wall switches:** with `OnOffTransitionTime` a plain On, Off or Toggle
+  fades. Off by default, kept over power cuts.
+* **Fades** run evenly and end on their target on time. Colours fade too: hue,
+  saturation, colour temperature, x/y, and between a colour and a white. Scenes
+  fade at the speed they were stored with (it was ten times too fast), and
+  Off With Effect fades.
+* **Brighter colours.** Pale colours are mixed from all five LEDs: pastels give two
+  to three times the light, cream and white from the colour wheel more than four
+  times. Pure red and blue have no stray green in them any more (blue measures a
+  fifth darker for it), and a colour keeps its tint when it is dimmed. So does a
+  white on the `even` scale.
+* **Colour loop** (`colorLoopSet`) works.
+* **After a power cut** a coloured fixture comes back in its colour, one at the
+  dimmest level at that level, and the start-up settings (on/off, level, colour
+  temperature) are saved the moment they are set.
+* The countdown of `onWithTimedOff` goes on under a light show.
+
+#### Light shows
+
+Full reference: [docs/light_show.md](docs/light_show.md).
+
+* **64 steps** in a list (32 before), and a step may also set phase, spread,
+  duration, takeover, density, colour fade, style and a strobe.
+* **White strobes over a running show**, which goes on underneath and is in time
+  when they end; every fixture picks its own rate if none is given.
+* **Draws:** "one or two of fixtures 6 to 18 strobe now". Every fixture works out
+  the same answer from one random number sent with the start. Different every run,
+  never the same fixture again before all had their turn, and not one message
+  during the show.
+* **One dimmer for a whole show** that no step can overwrite. At 0 the show runs
+  unseen: a rehearsal in the dark.
+* **Colours that fade**, `chase`, `color_step`, `snow` and `wave` in the show's own
+  colour if you like (a red chase), and show colours that use the white LEDs too, up
+  to four times brighter.
+* **Coming in late:** a fixture that missed the start joins at the right second.
+* **Proof:** a checksum of the loaded list and of each stored show, and a plain
+  reason when a message was refused.
+* A brighter `explode`, a smoother `pulse`, and a room that somebody switches off
+  stays off during a show. A setting sent to a group no longer cancels a start that
+  is waiting for its moment.
+
+#### Finding its own way back
+
+* **Self-repair (build 47).** Every 20 to 28 minutes a fixture tells the hub whether
+  it is on and wants that acknowledged. If nothing comes back it asks again, tries up
+  to three other neighbours, then forgets its routes and message counters and looks
+  for a new way: about two minutes in all. After that it goes on every 5 to 10
+  minutes, and only as a last resort, and only while it is dark, does it restart.
+  Until build 44 such a fixture stayed deaf until somebody cut its power.
+* So the hub's idea of on and off is never wrong for much longer than that, and a
+  fixture announces itself after every start.
+* A fixture that was wiped keeps its message counter. Paired again from zero it
+  could look deaf to its neighbours for days.
+* After a command to a group the fixtures answer spread out instead of all at once.
+
+#### Power cuts and the pairing gesture
+
+* **Pairing takes five quick power cycles**, each on for half a second to two
+  seconds. It was three, and the shortest flicker counted: most likely how a
+  flapping mains supply wiped fixtures here three times. Starts after a crash do not
+  count any more either.
+* A power cut in the middle of tidying up the settings no longer wipes the fixture.
+* **Touchlink is closed** on a fixture that has a network: a remote held next to it
+  cannot carry it off.
+
+#### Seeing what is going on
+
+* **Health numbers**, read with `zigbee2mqtt/<device>/get {"health": ""}`: why it last
+  restarted, uptime, restarts, faults, why it was last wiped, messages lost, channel
+  busy, free timers, searches for a new route, the way its messages take to the hub,
+  how often the hub was gone and how it came back.
+* **It checks its own program at every start.** A damaged one says so and takes the
+  same build again, instead of claiming to be up to date.
+* It reports whether the radio crystal's stored calibration looks odd. It is used all
+  the same: leaving it out would move the radio of a fixture that works.
+
+#### For whoever changes this code
+
+* **`tools/lamp_hosttest/`**: the firmware's own C code, with the vendor's ZCL,
+  settings, timer and update code, runs on a PC as a pretend lamp with a pretend hub,
+  radio, flash chip and five LEDs. Try every change there first.
+* `tools/converter_hosttest/` does the same for the zigbee2mqtt converter.
+
+#### Coming from an older build
+
+* **Install the converter of this tag first**
+  ([`converters/moes_ts0505b_light_show.js`](converters/moes_ts0505b_light_show.js)).
+  It goes on working with older builds, shows each fixture only the controls its build
+  has, and refuses the new settings for a group with an older fixture in it, because
+  that one would drop the whole message.
+* Nothing changes its brightness by itself: every fixture stays on `stock` until you
+  choose `even`.
+* A wiped fixture is back on `stock`, without groups, shows and index.
+
 ### Build 44, one day after build 43
 
 Build 43 shipped on the evening of 2026-09-16 and build 44 on the morning of
@@ -302,36 +487,42 @@ it; the first fails on build 43 and passes on build 44. Nothing else moved:
 steady levels, the fade to black, stored shows and the light-show engine are
 byte-for-byte build 43.
 
-Until every fixture is on build 44 the converter carries a small temporary
-guard that only shortens a turn-on transition from an off fixture enough to
-clear level 1. It has no brightness floor. Remove it once the rollout is done.
-
 ### Status, honestly
 
-**Build 44 is the current release** (`v1.44s3.3`,
-[release b44](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b44)).
+**Build 48 is the current release** (`v1.48s3.3`, file version `0x11303003`,
+[release b48](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b48)).
 Build 37 introduced the light-show engine in its working form, builds 38-40
 made `transition:` fades smooth, build 43 took the fade to black and put
-stored shows on the chip, and build 44 fixed a dim turn-on with a fade
-switching itself off (see the section above).
+stored shows on the chip, build 44 fixed a dim turn-on with a fade switching
+itself off, and build 48 is everything in the section above.
 
-* Builds through 40 have run on a fleet of about fifty fixtures across a house,
-  including conversions from stock, mains power cycles and weeks of operation.
+* **It runs on all 49 fixtures of one house** since 2026-12-26: updated over the
+  air one after the other, first one fixture, then one room, then the rest. After
+  each update the tool compared build, settings, groups, show number and stored
+  shows with before, let the fixture check its own program, and looked at the
+  watts of its circuit where there is a meter. None was lost.
+* **On the bench** the same image went onto a fixture by wire and over the air,
+  from 44, from 45 and to a higher number, lit and dark, with a power cut in
+  between, under two light sensors.
+* **On a PC** the firmware's own code runs as a pretend lamp
+  (`tools/lamp_hosttest/`): power cuts at every single flash write, lost and late
+  update blocks, a hub that is gone for a minute or for three days, and a house of
+  49 of them.
 * The fade work in builds 38-43 was measured, not eyeballed: a calibrated
   photometer (BH1750 + TSL2591) under a bench fixture, raw counts logged at
-  85 samples a second, reduced against the firmware's own arithmetic. The
-  measurements, the raw data and the tooling are in the companion repository
-  under `bench_photometry/`. They also record what the driver actually does:
-  linear in duty to about level 48, saturating above it.
-* Build 43's stored shows were verified on the bench (uploads of 1-23 entries
-  counted exactly, save/recall/run from one frame, slot 0 back after a mains
-  cycle) and the fixture-by-fixture rollout across the house began on
-  2026-09-16; the first fixtures passed a functional gate before the rest
-  followed.
-* Earlier over-the-air rollouts (builds 37 and 40) updated the whole fleet
-  unattended, one fixture at a time; stalled transfers resumed from their
-  checkpoint, and no fixture was lost.
-* It has not yet had a long soak on build 43.
+  85 samples a second. The measurements, the raw data and the tooling are in the
+  companion repository under `bench_photometry/`.
+
+Not proven:
+
+* No long soak yet. Builds 37 to 44 ran for weeks to months in the same house,
+  build 48 since the day it was released.
+* The self-repair has been provoked on the bench and in the simulation. In the
+  house one fixture has used its first steps so far; the restart in the dark has
+  not been needed.
+* The white part of a mixed colour is worked out from the data sheets of such
+  LEDs, not measured.
+* Nobody else has reproduced any of this independently.
 
 What does **not** count as evidence here, because it misled this project
 repeatedly: a successful Zigbee command or attribute readback does not prove

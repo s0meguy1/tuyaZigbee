@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "shim/tl_common.h"
+#include "../../light/moes_bootmark.h"
 #include "../../light/moes_rescue.h"
 #include "../../light/moes_liveness.h"
 
@@ -377,6 +378,8 @@ void host_systemReset(void)
  * is kept as a dummy so the scenarios can assert the liveness IRQ reset does
  * NOT call it (an IRQ-context NV write would be the bug). */
 void moes_resetSkipNextBoot(void){ host_skipWrites++; }
+static u8 host_reason;             /* what moes_bootMarkSet() was told last */
+void moes_bootMarkSet(u8 code){ host_reason = code; }
 
 /* ------------------------------------------------------------------ */
 /* Test harness                                                        */
@@ -899,6 +902,7 @@ static void t_wedge_silence_forces_reset(void)
 	tick_hw_all(1);
 	CHECK(host_resetCount == 1, "fuse expiry must reset exactly once, got %d", host_resetCount);
 	CHECK(host_skipWritesAtReset == 0, "the IRQ reset must be unmarked (no moes_resetSkipNextBoot)");
+	CHECK(host_reason == MOES_RESTART_STUCK, "the IRQ reset must say why, reason 0x%02x", host_reason);
 }
 
 static void t_hw_sample_callback_explicitly_rearms(void)

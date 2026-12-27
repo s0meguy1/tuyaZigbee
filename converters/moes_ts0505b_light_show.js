@@ -44,6 +44,36 @@
  *   runs, apply live to a running one, and STOP returns the fixture to its own
  *   colour on every path. hue 360 = follow the fixture's colour.
  *
+ * BUILD 45 (2026-12-26). The controls marked "build 45" appear only on lamps
+ * that run it, and a group write that uses one is refused while the group still
+ * holds an older lamp: those refuse the whole frame, so half a room would react.
+ *
+ *   light_show_strobe    white flicker laid over whatever the show draws, for so
+ *                        many ms: {"light_show_strobe":{"ms":800}}.
+ *   light_show_dimmer    percent, scales everything a show draws.
+ *   light_show_color_fade ms that every change of the show colour takes.
+ *   light_show_style     'keep_color': chase, color_step, snow and wave stay on
+ *                        the show colour. 'bright': show colours use the white
+ *                        LEDs too, which are far stronger than the coloured ones.
+ *   light_show_cue_run   'join' / 'join_loop': as run / loop for a lamp that is
+ *                        not running its list, nothing for one that is. With
+ *                        `position` (ms) in the same light_show_cue a lamp that
+ *                        missed the start comes in where the others are.
+ *   light_show_cue_list  64 entries. An entry may also name phase, spread,
+ *                        duration, takeover, density, strobe, color_fade and
+ *                        style, or be a draw: {"t":12000,"draw":{"first":6,
+ *                        "last":18,"min":1,"max":2,"ms":900}} makes one or two
+ *                        of the lamps with index 6 to 18 flicker, chosen by the
+ *                        lamps themselves from `seed` in the starting cue.
+ *   light_show_cue_crc, light_show_slot_crcs   checksums of the loaded and the
+ *                        stored lists: compare instead of counting entries.
+ *   light_show_error     why the lamp refused the last frame.
+ *   health               {"health":""} to .../get fills the key `health`: why and
+ *                        how often it restarted, uptime, lost messages, free
+ *                        timers, whether its program is intact. From build 47 also
+ *                        when the hub last answered it, and what it did about it
+ *                        when it did not (light/moes_hub.h).
+ *
  *   State is REAL: every value is reported by the chip after a unicast write
  *   and on `/get`. Group writes are deliberately not reported (nineteen
  *   fixtures answering every cue would eat the show's airtime), so after a
@@ -88,6 +118,13 @@
  *     0x73 index      0..254, 255 none (NV)     0x7A density  0 auto, 1..100
  *     0x74 spread     0..359                    0x7B cue_load raw, 0x7C cue_run
  *                                               0x7D cue_count (report only)
+ *     0x7E cue_save, 0x7F cue_recall  slot 0-3  0x80 cue_slots (report only)
+ *   build 45:
+ *     0x81 strobe     [level][speed][ms u16]    0x85 slot_crcs  4 x u32 (report only)
+ *     0x82 dimmer     0..100 %                  0x86 position   ms, with cue_run
+ *     0x83 seed       u32                       0x87 color_fade ms
+ *     0x84 cue_crc    u32 (report only)         0x88 style      bits
+ *                                               0x89 error      (report only)
  *
  * On a light still running STOCK firmware these controls do nothing at all -
  * the stock app ignores these datapoint ids - so one definition safely covers
@@ -96,10 +133,11 @@
  * --------------------------------------------------------------------------
  * Install: data/external_converters/ (z2m >= 2.0 auto-loads every file in
  * that directory; the old `external_converters:` YAML key is ignored).
- * Requires a z2m restart to take effect.
- * To revert: delete the file and restart.
+ * z2m loads it at its start, or at once when it is saved through its own page
+ * or the topic bridge/request/converter/save.
  */
 
+const {crc32} = require('node:zlib');
 const {definitions} = require('zigbee-herdsman-converters/devices/tuya');
 const tuya = require('zigbee-herdsman-converters/lib/tuya');
 const utils = require('zigbee-herdsman-converters/lib/utils');
@@ -152,14 +190,20 @@ const DP = {
     DURATION: 0x78, TAKEOVER: 0x79, DENSITY: 0x7a, CUE_LOAD: 0x7b, CUE_RUN: 0x7c,
     CUE_COUNT: 0x7d,
     CUE_SAVE: 0x7e, CUE_RECALL: 0x7f, CUE_SLOTS: 0x80,   // build 43: stored shows
+    STROBE: 0x81, DIMMER: 0x82, SEED: 0x83, CUE_CRC: 0x84, SLOT_CRCS: 0x85,   // build 45
+    POSITION: 0x86, COLOR_FADE: 0x87, STYLE: 0x88, ERROR: 0x89,
 };
 
 const HUE_FOLLOW = 360;      // wire value meaning "follow the fixture's colour"
 const LEVEL_FOLLOW = 255;    // wire value meaning "follow the fixture's brightness"
 const INDEX_NONE = 255;
 const TAKEOVER = ['release', 'hold'];   // index IS the wire value
-const CUE_RUN = ['stop', 'run', 'loop']; // index IS the wire value
-const CUE_MAX = 32;
+const CUE_RUN = ['stop', 'run', 'loop', 'join', 'join_loop']; // index IS the wire value; the last two: build 45
+const STYLE = ['normal', 'keep_color', 'bright', 'keep_color_bright']; // index IS the wire value (two bits)
+const CUE_MAX = 64;
+const CUE_MAX_44 = 32;       // up to build 44
+const CUE_SET = 0xfe;        // second kind of cue entry, build 45: set one datapoint
+const CUE_DRAW = 0xfd;       // third kind, build 45: some lamps of a range strobe
 const CUE_WIRE_LEN = 9;
 const CUE_PER_FRAME = 7;     // 7 * 9 + 1 = 64 raw + 4 dp header + 2 seq = 70 bytes: inside one unfragmented frame (build 43: was 6)
 const CUE_SLOTS_MAX = 4;     // flash slots for stored shows on the chip (build 43)
@@ -202,6 +246,7 @@ const dpEnum = (dp, v) => ({dp, datatype: tuya.dataTypes.enum, data: Buffer.from
 const dpRaw = (dp, buf) => ({dp, datatype: tuya.dataTypes.raw, data: buf});
 const dpU8 = (dp, v) => ({dp, datatype: tuya.dataTypes.number, data: Buffer.from([v & 0xff])});
 const dpU16 = (dp, v) => ({dp, datatype: tuya.dataTypes.number, data: Buffer.from([(v >> 8) & 0xff, v & 0xff])});
+const dpU32 = (dp, v) => ({dp, datatype: tuya.dataTypes.number, data: Buffer.from([v >>> 24, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff])});
 
 const frameBytes = (dpValues) => 2 + dpValues.reduce((n, d) => n + 4 + d.data.length, 0);
 
@@ -282,7 +327,46 @@ const CUE_FIELDS = {
         const n = num('cue_recall', v, 0, CUE_SLOTS_MAX - 1);
         return [dpU8(DP.CUE_RECALL, n), {}];
     },
+    // Build 45.
+    strobe: (v) => {
+        const s = typeof v === 'object' && v !== null ? v : {ms: v};
+        for (const k of Object.keys(s)) if (!['ms', 'speed', 'level'].includes(k)) throw new Error(`strobe: unknown field '${k}'; one of ms, speed, level`);
+        const ms = num('strobe ms', s.ms, 0, 65535);
+        const speed = s.speed === undefined || s.speed === 'random' ? 0 : num('strobe speed', s.speed, 1, 100);
+        const level = s.level === undefined ? 0 : num('strobe level', s.level, 1, 254);
+        return [dpU32(DP.STROBE, ((level << 24) | (speed << 16) | ms) >>> 0), {}];
+    },
+    dimmer: (v) => {
+        const n = num('dimmer', v, 0, 100);
+        return [dpU8(DP.DIMMER, n), {light_show_dimmer: n}];
+    },
+    seed: (v) => {
+        const n = v === 'random' ? Math.floor(Math.random() * 0x100000000) : num('seed', v, 0, 0xffffffff);
+        return [dpU32(DP.SEED, n), {}];
+    },
+    position: (v) => {
+        const n = num('position', v, 0, 65535);
+        return [dpU16(DP.POSITION, n), {}];
+    },
+    color_fade: (v) => {
+        const n = num('color_fade', v, 0, 65535);
+        return [dpU16(DP.COLOR_FADE, n), {light_show_color_fade: n}];
+    },
+    style: (v) => {
+        const i = enumIndex('style', STYLE, v);
+        return [dpU8(DP.STYLE, i), {light_show_style: STYLE[i]}];
+    },
 };
+
+// Fields a lamp older than build 45 refuses, and with them the whole frame.
+const FIELDS_45 = ['strobe', 'dimmer', 'seed', 'position', 'color_fade', 'style'];
+const fieldNeeds45 = (field, value) => FIELDS_45.includes(field) ||
+    (field === 'cue_run' && enumIndex('cue_run', CUE_RUN, value) > CUE_RUN.indexOf('loop'));
+
+// What an entry of a cue list may name besides effect, speed, colour, level and
+// fade: each becomes an entry of its own on the chip, just before them.
+const CUE_ENTRY_SETS = ['phase', 'spread', 'duration', 'takeover', 'density', 'color_fade', 'style', 'strobe'];
+const CUE_ENTRY_PLAIN = ['effect', 'speed', 'hue', 'saturation', 'level', 'fade'];
 
 // bitmap -> "0,2", or "none"
 const slotsText = (v) => {
@@ -291,12 +375,32 @@ const slotsText = (v) => {
     return s.length ? s.join(',') : 'none';
 };
 
+const hex8 = (n) => (n >>> 0).toString(16).padStart(8, '0');
+
+const crcText = (v) => (v ? hex8(v) : 'none');
+
+// Why a lamp refused a frame (MOES_FXE_* in light/moes_fxwire.h).
+const errorText = (v) => {
+    const [reason, dp, detail] = v;
+    const name = Object.keys(DP).find((k) => DP[k] === dp)?.toLowerCase() ?? `0x${dp.toString(16)}`;
+    switch (reason) {
+    case 0: return 'none';
+    case 1: return 'message cut short';
+    case 2: return `unknown setting ${name}`;
+    case 3: return `value out of range: ${name}`;
+    case 4: return `bad cue entry ${detail}`;
+    case 5: return `cue list incomplete from entry ${detail}`;
+    case 6: return `slot ${detail} is empty`;
+    case 7: return `slot ${detail} could not be written or read`;
+    case 8: return 'no timer free';
+    default: return `error ${reason}`;
+    }
+};
+
 // Cue-list entry -> 9 wire bytes:
 //   t u16 | effect u8 | speed u8 | hue u16 | sat u8 | level u8 | fade u8 (100 ms)
 // Missing fields mean "keep what is set". effect 'stop' releases the output.
-const cueEntryBytes = (entry, i) => {
-    if (typeof entry !== 'object' || entry === null) throw new Error(`cue ${i} must be an object`);
-    const t = num(`cue ${i} t`, entry.t ?? 0, 0, 65535);
+const cuePlainBytes = (entry, i, t) => {
     const effect = entry.effect === undefined || entry.effect === 'keep' ? 0xff : effectIndex(entry.effect);
     const speed = entry.speed === undefined ? 0 : num(`cue ${i} speed`, entry.speed, 1, 100);
     const hue = entry.hue === undefined ? 0xffff : hueValue(entry.hue);
@@ -305,6 +409,60 @@ const cueEntryBytes = (entry, i) => {
     const fadeMs = entry.fade === undefined ? 0 : num(`cue ${i} fade`, entry.fade, 0, 25500);
     const fade = Math.round(fadeMs / 100);
     return [t >> 8, t & 0xff, effect, speed, hue >> 8, hue & 0xff, sat, level, fade];
+};
+
+// Build 45:  t u16 | 0xFE | datapoint u8 | value u32 | 0
+const cueSetBytes = (field, value, t) => {
+    const [dp] = CUE_FIELDS[field](value);
+    const v = Buffer.concat([Buffer.alloc(4 - dp.data.length), dp.data]);
+    return [t >> 8, t & 0xff, CUE_SET, dp.dp, ...v, 0];
+};
+
+// Build 45:  t u16 | 0xFD | first u8 | last u8 | min << 4 | max | number u8 | time u8 (100 ms) | speed u8
+// The number tells a draw from the ones before it. Draws of one range count up by
+// themselves; a lamp that was drawn is left out of the next draw of that range.
+const cueDrawBytes = (draw, i, t, drawn) => {
+    for (const k of Object.keys(draw)) {
+        if (!['first', 'last', 'min', 'max', 'count', 'ms', 'speed', 'number'].includes(k)) throw new Error(`cue ${i} draw: unknown field '${k}'`);
+    }
+    const first = num(`cue ${i} draw first`, draw.first, 0, 254);
+    const last = num(`cue ${i} draw last`, draw.last, first, 254);
+    const min = num(`cue ${i} draw min`, draw.min ?? draw.count, 0, 15);
+    const max = num(`cue ${i} draw max`, draw.max ?? draw.count, Math.max(min, 1), Math.min(last - first + 1, 15));
+    const time = Math.round(num(`cue ${i} draw ms`, draw.ms, 50, 25500) / 100);
+    const speed = draw.speed === undefined || draw.speed === 'random' ? 0 : num(`cue ${i} draw speed`, draw.speed, 1, 100);
+    const range = `${first}-${last}`;
+    const number = draw.number === undefined ? drawn[range] ?? 0 : num(`cue ${i} draw number`, draw.number, 0, 255);
+    drawn[range] = number + 1;
+    return [t >> 8, t & 0xff, CUE_DRAW, first, last, (min << 4) | max, number, time, speed];
+};
+
+// The whole list -> wire entries, and whether it takes build 45 to play it.
+const cueListWire = (list) => {
+    const wire = [];
+    const drawn = {};
+    let before = 0;
+    let needs45 = false;
+    list.forEach((entry, i) => {
+        if (typeof entry !== 'object' || entry === null) throw new Error(`cue ${i} must be an object`);
+        const t = num(`cue ${i} t`, entry.t ?? 0, 0, 65535);
+        if (t < before) throw new Error(`light_show_cue_list: entry ${i} (t=${t}) is earlier than entry ${i - 1} (t=${before}); entries must be in time order`);
+        before = t;
+        const fields = Object.keys(entry).filter((k) => k !== 't' && entry[k] !== undefined);
+        for (const k of fields) {
+            if (k !== 'draw' && !CUE_ENTRY_SETS.includes(k) && !CUE_ENTRY_PLAIN.includes(k)) {
+                throw new Error(`cue ${i}: unknown field '${k}'; one of t, ${[...CUE_ENTRY_PLAIN, ...CUE_ENTRY_SETS, 'draw'].join(', ')}`);
+            }
+        }
+        const sets = CUE_ENTRY_SETS.filter((k) => fields.includes(k));
+        for (const k of sets) wire.push(cueSetBytes(k, entry[k], t));
+        if (entry.draw !== undefined) wire.push(cueDrawBytes(entry.draw, i, t, drawn));
+        if (sets.length || entry.draw !== undefined) needs45 = true;
+        // An entry with nothing but a time marks the length of a loop.
+        if (!fields.length || CUE_ENTRY_PLAIN.some((k) => fields.includes(k))) wire.push(cuePlainBytes(entry, i, t));
+    });
+    if (wire.length > CUE_MAX) throw new Error(`light_show_cue_list makes ${wire.length} entries on the chip; it holds ${CUE_MAX}`);
+    return {wire, needs45: needs45 || wire.length > CUE_MAX_44};
 };
 
 // --- toZigbee ------------------------------------------------------------
@@ -318,6 +476,8 @@ const tzLightShow = {
         'light_show_density', 'light_show_duration',
         'light_show_cue', 'light_show_cue_list', 'light_show_cue_run',
         'light_show_cue_save', 'light_show_cue_recall',
+        'light_show_strobe', 'light_show_dimmer', 'light_show_color_fade', 'light_show_style',
+        'light_show_cue_crc', 'light_show_slot_crcs', 'light_show_error',   // to ask for, not to set
     ],
     convertSet: async (entity, key, value, meta) => {
         if (key === 'light_show_cue') {
@@ -330,6 +490,7 @@ const tzLightShow = {
                 const pack = CUE_FIELDS[field];
                 if (!pack) throw new Error(`light_show_cue: unknown field '${field}'; one of ${Object.keys(CUE_FIELDS).join(', ')}`);
                 const [dp, st] = pack(raw);
+                if (fieldNeeds45(field, raw)) requireBuild(45, entity, `light_show_cue with ${field}`);
                 dpValues.push(dp);
                 state = {...state, ...st};
             }
@@ -342,12 +503,8 @@ const tzLightShow = {
             if (!Array.isArray(value) || value.length === 0 || value.length > CUE_MAX) {
                 throw new Error(`light_show_cue_list must be an array of 1-${CUE_MAX} entries`);
             }
-            const entries = value.map(cueEntryBytes);
-            for (let i = 1; i < entries.length; i++) {
-                const tPrev = (entries[i - 1][0] << 8) | entries[i - 1][1];
-                const tThis = (entries[i][0] << 8) | entries[i][1];
-                if (tThis < tPrev) throw new Error(`light_show_cue_list: entry ${i} (t=${tThis}) is earlier than entry ${i - 1} (t=${tPrev}); entries must be in time order`);
-            }
+            const {wire: entries, needs45} = cueListWire(value);
+            if (needs45) requireBuild(45, entity, 'this light_show_cue_list');
             // Frame 0 starts a new list on the chip (start index 0), the rest
             // append. Sent in order; the chip refuses to run a list with a gap.
             for (let start = 0; start < entries.length; start += CUE_PER_FRAME) {
@@ -355,11 +512,16 @@ const tzLightShow = {
                 const raw = Buffer.from([start, ...chunk.flat()]);
                 await send(entity, [dpRaw(DP.CUE_LOAD, raw)]);
             }
-            return lightShowSetResult(entity, {light_show_cue_count: entries.length, light_show_cue_run: 'stop'});
+            return lightShowSetResult(entity, {
+                light_show_cue_count: entries.length,
+                light_show_cue_run: 'stop',
+                ...(oldestBuild(entity) >= 45 ? {light_show_cue_crc: hex8(crc32(Buffer.from(entries.flat())))} : {}),
+            });
         }
 
         if (key === 'light_show_cue_run') {
             const [dp, state] = CUE_FIELDS.cue_run(value);
+            if (fieldNeeds45('cue_run', value)) requireBuild(45, entity, `light_show_cue_run ${value}`);
             await send(entity, [dp]);
             return lightShowSetResult(entity, state);
         }
@@ -384,10 +546,13 @@ const tzLightShow = {
             light_show_saturation: 'saturation', light_show_spread: 'spread', light_show_level: 'level',
             light_show_takeover: 'takeover', light_show_density: 'density', light_show_duration: 'duration',
             light_show_cue_save: 'cue_save', light_show_cue_recall: 'cue_recall',
+            light_show_strobe: 'strobe', light_show_dimmer: 'dimmer',
+            light_show_color_fade: 'color_fade', light_show_style: 'style',
         };
         const field = simple[key];
         if (field) {
             const [dp, state] = CUE_FIELDS[field](value);
+            if (fieldNeeds45(field, value)) requireBuild(45, entity, key);
             await send(entity, [dp]);
             return lightShowSetResult(entity, state);
         }
@@ -421,7 +586,103 @@ const tuyaDatapoints = [
     [DP.CUE_RUN, 'light_show_cue_run', {from: (v) => CUE_RUN[v] ?? v}],
     [DP.CUE_COUNT, 'light_show_cue_count', asIs],
     [DP.CUE_SLOTS, 'light_show_cue_slots', {from: (v) => slotsText(v)}],
+    // build 45, in a report of their own
+    [DP.DIMMER, 'light_show_dimmer', asIs],
+    [DP.COLOR_FADE, 'light_show_color_fade', asIs],
+    [DP.STYLE, 'light_show_style', {from: (v) => STYLE[v] ?? v}],
+    [DP.CUE_CRC, 'light_show_cue_crc', {from: (v) => crcText(v)}],
+    [DP.SLOT_CRCS, 'light_show_slot_crcs', {from: (v) => [0, 4, 8, 12].map((i) => crcText(Buffer.from(v).readUInt32BE(i))).join(',')}],
+    [DP.ERROR, 'light_show_error', {from: (v) => errorText(v)}],
 ];
+
+// --- health (build 45) ----------------------------------------------------
+//
+// Plain ZCL attributes on the same cluster (light/moes_health.h). They are not
+// exposed: ask with {"health":""} on the lamp's /get topic, read `health` in its
+// state. `at` says when it was asked, for the state is kept.
+const RESTART = {0x00: 'power', 0xe0: 'no reason given', 0xe1: 'update', 0xe2: 'wiped with the switch', 0xe3: 'told to leave', 0xe4: 'stuck', 0xe5: 'hub did not answer'};
+const restartText = (v) => RESTART[v] ?? `exception ${hex8(v - 1).slice(6)}`;
+const HEALTH = {
+    4: ['last_restart', restartText],
+    5: ['uptime', (v) => v],
+    6: ['restarts', (v) => v],
+    7: ['faults', (v) => v],
+    8: ['last_fault', (v) => (v ? restartText(v) : 'none')],
+    9: ['last_wipe', (v) => ['none', 'with the switch', 'told to leave', 'foreign settings'][v] ?? v],
+    10: ['rejoins', (v) => v],
+    11: ['undelivered', (v) => v],
+    12: ['channel_busy', (v) => v],
+    13: ['timers_free', (v) => v],
+    14: ['timers_free_least', (v) => v],
+    15: ['program_checksum', hex8],
+    16: ['program', (v) => ['not checked yet', 'intact', 'damaged'][v] ?? v],
+    17: ['crystal_trim', (v) => ['default', 'stored', 'stored, but odd'][v] ?? v],
+    18: ['refused_as_old', (v) => v],
+    19: ['route_searches', (v) => v],
+    20: ['not_acknowledged', (v) => v],
+    21: ['out_of_buffers', (v) => v],
+    22: ['hub_silent', (v) => v],
+    23: ['hub_unanswered', (v) => v],
+    24: ['hub_way', (v) => (v === 0 ? 'straight' : v === 0xfffe ? 'none known' : `over 0x${v.toString(16).padStart(4, '0')}`)],
+    25: ['hub_back_by_itself', (v) => v],
+    26: ['hub_back_another_way', (v) => v],
+    27: ['hub_back_after_new_start', (v) => v],
+    28: ['hub_ways_left', (v) => v],
+    29: ['hub_restarts', (v) => v],
+};
+
+const tzHealth = {
+    key: ['health'],
+    convertGet: async (entity, key, meta) => {
+        requireBuild(45, entity, 'health');
+        // In parts, so that each answer fits one frame.
+        await entity.read('manuSpecificTuya', [4, 5, 6, 7, 8, 9, 10, 11]);
+        await entity.read('manuSpecificTuya', [12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+        if (oldestBuild(entity) >= 47) await entity.read('manuSpecificTuya', [22, 23, 24, 25, 26, 27, 28, 29]);
+    },
+};
+
+const fzHealth = {
+    cluster: 'manuSpecificTuya',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg, publish, options, meta) => {
+        const part = {};
+        for (const [id, value] of Object.entries(msg.data)) {
+            const [name, from] = HEALTH[id] ?? [];
+            if (name && value !== undefined && value !== null) part[name] = from(value);
+        }
+        const state = {};
+        if (msg.data[ATTR_CURVE] !== undefined) state.brightness_curve = CURVES[msg.data[ATTR_CURVE]];
+        if (Object.keys(part).length) {
+            state.health = {...globalStore.getValue(msg.endpoint, 'health', {}), ...part, at: new Date().toISOString()};
+            globalStore.putValue(msg.endpoint, 'health', state.health);
+        }
+        return Object.keys(state).length ? state : undefined;
+    },
+};
+
+// --- brightness curve (build 48) --------------------------------------------
+//
+// How much light a brightness stands for, kept in the lamp. Written to a group it
+// reaches the whole room at once; ask each lamp afterwards, for its answer to a
+// group write is not looked at. A wiped lamp is back on "stock".
+const CURVES = ['stock', 'even'];
+const ATTR_CURVE = 0x20;
+
+const tzCurve = {
+    key: ['brightness_curve'],
+    convertSet: async (entity, key, value, meta) => {
+        requireBuild(48, entity, key);
+        const curve = CURVES.indexOf(value);
+        if (curve < 0) throw new Error(`${key} must be one of ${CURVES.join(', ')}, got '${value}'`);
+        await entity.write('manuSpecificTuya', {[ATTR_CURVE]: {value: curve, type: 0x20}});
+        return {state: {brightness_curve: value}};
+    },
+    convertGet: async (entity, key, meta) => {
+        requireBuild(48, entity, key);
+        await entity.read('manuSpecificTuya', [ATTR_CURVE]);
+    },
+};
 
 // --- definition ----------------------------------------------------------
 
@@ -455,12 +716,29 @@ const hasCustomFirmware = (device) => {
     return CUSTOM_BUILD_ID.test(device?.softwareBuildID ?? '');
 };
 
+// "v1.45s3.3" -> 45. Refreshed by an interview, which z2m does after every update.
+const buildNumber = (device) => utils.isDummyDevice(device) ? 99 : Number(/^v\d+\.(\d+)s/.exec(device?.softwareBuildID ?? '')?.[1] ?? 0);
+
 const isCustomMoesDevice = (device) => device?.modelID === MOES_MODEL_ID &&
     device?.manufacturerName === MOES_MANUFACTURER && hasCustomFirmware(device);
 
 const isCustomMoesEntity = (entity) => {
     const endpoints = utils.isGroup(entity) ? entity.members : [entity];
     return endpoints.some((endpoint) => isCustomMoesDevice(endpoint?.getDevice?.()));
+};
+
+// The oldest build among the lamps of this kind that a message would reach.
+const oldestBuild = (entity) => {
+    const devices = (utils.isGroup(entity) ? entity.members : [entity]).map((endpoint) => endpoint?.getDevice?.())
+        .filter((d) => d?.modelID === MOES_MODEL_ID && d?.manufacturerName === MOES_MANUFACTURER);
+    return devices.length ? Math.min(...devices.map(buildNumber)) : 0;
+};
+
+const requireBuild = (needed, entity, what) => {
+    const build = oldestBuild(entity);
+    if (build < needed) {
+        throw new Error(`${what} needs firmware build ${needed}${utils.isGroup(entity) ? ' on every lamp of the group' : ''}; ${build ? `found build ${build}` : 'no lamp with it here'}`);
+    }
 };
 
 /*
@@ -500,7 +778,7 @@ exposes.Composite.prototype.withFeatures = function (features) {
     return this;
 };
 
-const cueFeatures = () => [
+const cueFeatures = (build) => [
     exposes.enum('effect', ea.SET, EFFECTS).withDescription('Effect to (re)start; "stop" releases the output and aborts a cue list.'),
     exposes.numeric('speed', ea.SET).withValueMin(1).withValueMax(100),
     exposes.numeric('phase', ea.SET).withValueMin(0).withValueMax(359).withUnit('°'),
@@ -513,12 +791,27 @@ const cueFeatures = () => [
     exposes.numeric('duration', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms'),
     exposes.enum('takeover', ea.SET, TAKEOVER),
     exposes.numeric('density', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'),
-    exposes.enum('cue_run', ea.SET, CUE_RUN),
+    exposes.enum('cue_run', ea.SET, cueRunValues(build)),
     exposes.numeric('cue_save', ea.SET).withValueMin(0).withValueMax(CUE_SLOTS_MAX - 1).withDescription('Store the chip\'s complete cue list in flash slot 0-3.'),
     exposes.numeric('cue_recall', ea.SET).withValueMin(0).withValueMax(CUE_SLOTS_MAX - 1).withDescription('Load flash slot 0-3 into the cue list; with cue_run in the same frame, recall and start a stored show together.'),
+    ...(build < 45 ? [] : [
+        exposes.numeric('position', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms').withDescription('With cue_run: start this far into the list.'),
+        exposes.numeric('seed', ea.SET).withValueMin(0).withValueMax(0xffffffff).withDescription('With cue_run: what the draws of the list are made from. The same for every lamp, a new one for every run.'),
+        exposes.numeric('dimmer', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'),
+        exposes.numeric('color_fade', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms'),
+        exposes.enum('style', ea.SET, STYLE),
+    ]),
 ];
 
-const cueListEntry = () => exposes.composite('cue', 'cue', ea.SET)
+const cueRunValues = (build) => (build < 45 ? CUE_RUN.slice(0, 3) : CUE_RUN);
+
+const strobeFeatures = (e) => e
+    .withFeature(exposes.numeric('ms', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms').withDescription('For so long; 0 ends a running one.'))
+    .withFeature(exposes.numeric('speed', ea.SET).withValueMin(1).withValueMax(100).withDescription('Omit to let every lamp pick its own.'))
+    .withFeature(exposes.numeric('level', ea.SET).withValueMin(1).withValueMax(254).withDescription('Omit for the last one (254 at first).'));
+
+const cueListEntry = (build) => {
+    const e = exposes.composite('cue', 'cue', ea.SET)
     .withFeature(exposes.numeric('t', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms').withDescription('Time from the start of the sequence. Entries must be in time order; in loop mode the last entry\'s t is the loop length.'))
     .withFeature(exposes.enum('effect', ea.SET, EFFECTS).withDescription('Omit to keep the running effect; "stop" releases the output but the sequence carries on.'))
     .withFeature(exposes.numeric('speed', ea.SET).withValueMin(1).withValueMax(100))
@@ -526,6 +819,15 @@ const cueListEntry = () => exposes.composite('cue', 'cue', ea.SET)
     .withFeature(exposes.numeric('saturation', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'))
     .withFeature(exposes.numeric('level', ea.SET).withValueMin(0).withValueMax(254))
     .withFeature(exposes.numeric('fade', ea.SET).withValueMin(0).withValueMax(25500).withUnit('ms').withDescription('Ramp the level over this long (100 ms steps).'));
+    return build < 45 ? e : e
+        .withFeature(exposes.numeric('phase', ea.SET).withValueMin(0).withValueMax(359).withUnit('°'))
+        .withFeature(exposes.numeric('spread', ea.SET).withValueMin(0).withValueMax(359).withUnit('°'))
+        .withFeature(exposes.numeric('duration', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms'))
+        .withFeature(exposes.enum('takeover', ea.SET, TAKEOVER))
+        .withFeature(exposes.numeric('density', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'))
+        .withFeature(exposes.numeric('color_fade', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms'))
+        .withFeature(exposes.enum('style', ea.SET, STYLE));
+};
 
 const definition = {...builtin};
 
@@ -546,14 +848,26 @@ Object.assign(definition, {
     // inherited intact. An earlier draft assigned `exposes` from
     // `builtin.exposes` - which is undefined on a modern extend-based
     // definition - and would have replaced every light control with just these.
-    toZigbee: [tzMoesBrightness, ...(builtin.toZigbee ?? []).filter((converter) => converter !== builtinBrightnessConverter), tzLightShow],
-    fromZigbee: [...(builtin.fromZigbee ?? []), tuya.fz.datapoints],
-    meta: {...(builtin.meta ?? {}), tuyaDatapoints},
+    toZigbee: [tzMoesBrightness, ...(builtin.toZigbee ?? []).filter((converter) => converter !== builtinBrightnessConverter), tzLightShow, tzHealth, tzCurve],
+    fromZigbee: [...(builtin.fromZigbee ?? []), tuya.fz.datapoints, fzHealth],
+    // turnsOffAtBrightness1: Zigbee's Level Control rule says a with-on/off move whose
+    // target is the minimum (level 1) switches the light OFF, and this firmware follows it.
+    // zigbee2mqtt replays the REMEMBERED brightness on a plain turn-on whenever a transition
+    // applies (every fixture here has the 1 s default), so a room parked at level 1 by a
+    // remote hold would never come back on from its wall switch. With this flag the library
+    // sends 2 instead of 1 in both the explicit and the remembered path (2026-09-19).
+    meta: {...(builtin.meta ?? {}), tuyaDatapoints, turnsOffAtBrightness1: true},
 
     // A function rather than an array, so the controls appear only on fixtures
     // actually running the custom firmware. z2m composes this with the exposes
     // contributed by `extend`, so the light itself is unaffected either way.
     exposes: (device, options) => !hasCustomFirmware(device) ? [] : [
+        ...(buildNumber(device) < 48 ? [] : [
+            exposes.enum('brightness_curve', ea.ALL, CURVES).withCategory('config')
+                .withDescription('How much light a brightness stands for. "stock": as the original lamps, where a quarter of the slider already gives ' +
+                    'three quarters of the light. "even": equal steps look equal, from a night light of about 1 % to full, and a white keeps its tint when it ' +
+                    'is dimmed. Set all lamps of a room alike.'),
+        ]),
         exposes.enum('light_show', ea.ALL, EFFECTS)
             .withDescription(
                 'On-device light show (custom firmware only; does nothing on stock). ' +
@@ -606,16 +920,17 @@ Object.assign(definition, {
                 'ONE Zigbee frame carrying any combination of the controls above plus an optional delay, applied atomically ' +
                 '(parameters first, then the effect, then cue_run). {"effect":"burst","hue":220,"level":254} lights sparks on a dark room in one frame; ' +
                 'add "delay":400 and every member of the group starts them 400 ms after receipt, together. A new cue replaces a pending delayed one.')
-            .withFeatures(cueFeatures()),
-        exposes.list('light_show_cue_list', ea.SET, cueListEntry())
+            .withFeatures(cueFeatures(buildNumber(device))),
+        exposes.list('light_show_cue_list', ea.SET, cueListEntry(buildNumber(device)))
             .withDescription(
-                'Upload a sequence of up to 32 timed entries to the chip (7 per frame, so 32 entries cost 5 frames - do it before the show). ' +
+                `Upload a sequence of up to ${buildNumber(device) < 45 ? CUE_MAX_44 : CUE_MAX} timed entries to the chip (7 per frame, so 32 entries cost 5 frames - do it before the show). ` +
                 'Then light_show_cue_run "run" plays the whole thing at 50 fps locally: one frame for the show. ' +
                 'Omitted fields keep their value; effect "stop" releases the output while the sequence continues. ' +
                 'Held in RAM until light_show_cue_save stores it in a flash slot (build 43): stored shows survive power cuts, slot 0 comes back by itself at power-up, ' +
                 'and light_show_cue_recall brings any slot back without an upload.'),
-        exposes.enum('light_show_cue_run', ea.ALL, CUE_RUN)
-            .withDescription('"run" plays the uploaded list once, "loop" repeats it (the last entry\'s t is the loop length), "stop" aborts it and stops the effect.'),
+        exposes.enum('light_show_cue_run', ea.ALL, cueRunValues(buildNumber(device)))
+            .withDescription('"run" plays the uploaded list once, "loop" repeats it (the last entry\'s t is the loop length), "stop" aborts it and stops the effect.' +
+                (buildNumber(device) < 45 ? '' : ' "join" and "join_loop" do the same on a lamp that is not running its list, and nothing on one that is.')),
         exposes.numeric('light_show_cue_count', ea.STATE)
             .withDescription('Entries the chip holds (device report).'),
         exposes.numeric('light_show_cue_save', ea.SET).withValueMin(0).withValueMax(CUE_SLOTS_MAX - 1)
@@ -624,6 +939,22 @@ Object.assign(definition, {
             .withDescription('Build 43. Load a stored show from flash slot 0-3 into the cue list, replacing it. In a light_show_cue frame with cue_run, one broadcast recalls and starts a stored show on a whole group.'),
         exposes.text('light_show_cue_slots', ea.STATE)
             .withDescription('Flash slots holding a stored show (device report), e.g. "0,2".'),
+        ...(buildNumber(device) < 45 ? [] : [
+            strobeFeatures(exposes.composite('light_show_strobe', 'light_show_strobe', ea.SET))
+                .withDescription('White flicker over whatever the show draws; the show runs on underneath.'),
+            exposes.numeric('light_show_dimmer', ea.ALL).withValueMin(0).withValueMax(100).withUnit('%')
+                .withDescription('Scales everything a show draws. Back to 100 when the show ends.'),
+            exposes.numeric('light_show_color_fade', ea.ALL).withValueMin(0).withValueMax(65535).withUnit('ms')
+                .withDescription('Every change of the show colour takes this long. Back to 0 when the show ends.'),
+            exposes.enum('light_show_style', ea.ALL, STYLE)
+                .withDescription('"keep_color": chase, color_step, snow and wave stay on the show colour. "bright": show colours use the white LEDs too. Back to "normal" when the show ends.'),
+            exposes.text('light_show_cue_crc', ea.STATE_GET).withCategory('diagnostic')
+                .withDescription('CRC-32 of the loaded cue list, "none" without a complete one (device report).'),
+            exposes.text('light_show_slot_crcs', ea.STATE_GET).withCategory('diagnostic')
+                .withDescription('The same for the four stored shows.'),
+            exposes.text('light_show_error', ea.STATE_GET).withCategory('diagnostic')
+                .withDescription('Why the lamp refused the last message, "none" if it did not. A lamp never answers a group: ask it with /get.'),
+        ]),
     ],
 });
 

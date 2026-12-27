@@ -81,23 +81,24 @@ static void cueEntry(unsigned char *w, unsigned short t, unsigned char effect, u
 int main(void)
 {
 	moes_fxFrame_t f;
+	moes_fxError_t err;
 	moes_fxWireStatus_e st;
 	moes_fxWireStatus_e pst;
 
 	printf("=== a build-27 single-datapoint frame still parses exactly as before ===\n");
 	{
 		fstart(7); fenum(MOES_DP_EFFECT, 12);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("effect enum frame is OK", st == MOES_FXW_OK);
 		check("only the effect bit is present", f.present == MOES_FXF_EFFECT);
 		check("effect is burst (12)", f.effect == 12);
 
 		fstart(8); fvalue(MOES_DP_SPEED, 73);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("4-byte value frame is OK", st == MOES_FXW_OK && f.present == MOES_FXF_SPEED && f.speed == 73);
 
 		fstart(9); fvalue(MOES_DP_HUE, 220);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("hue 220 explicit", st == MOES_FXW_OK && f.hue == 220);
 	}
 
@@ -110,7 +111,7 @@ int main(void)
 		fvalue(MOES_DP_SAT, 100);
 		fvalue(MOES_DP_SPEED, 100);
 		fenum(MOES_DP_EFFECT, 13);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("six-datapoint frame is OK", st == MOES_FXW_OK);
 		check("all six bits present", f.present == (MOES_FXF_DELAY | MOES_FXF_LEVEL | MOES_FXF_HUE | MOES_FXF_SAT | MOES_FXF_SPEED | MOES_FXF_EFFECT));
 		check("delay 400", f.delay == 400);
@@ -126,60 +127,60 @@ int main(void)
 		fenum(MOES_DP_EFFECT, 2);
 		fvalue(MOES_DP_SPEED, 101);   /* out of range */
 		memset(&f, 0xAA, sizeof f);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("speed 101 rejects as INVALID", st == MOES_FXW_INVALID);
 
 		fstart(12); fenum(MOES_DP_EFFECT, EF_MAX);
-		check("effect == MOES_EF_MAX rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("effect == MOES_EF_MAX rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 		fstart(13); fenum(MOES_DP_EFFECT, EF_MAX - 1);
-		check("effect == MOES_EF_MAX-1 (solid) accepts", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_OK);
+		check("effect == MOES_EF_MAX-1 (solid) accepts", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_OK);
 
 		fstart(14); fvalue(0x50, 1);   /* unknown id */
-		check("unknown datapoint rejects (a newer converter fails loudly)", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("unknown datapoint rejects (a newer converter fails loudly)", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 
 		fstart(15); fvalue(MOES_DP_TAKEOVER, 2);
-		check("takeover 2 rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
-		fstart(16); fvalue(MOES_DP_CUE_RUN, 3);
-		check("cue_run 3 rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("takeover 2 rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
+		fstart(16); fvalue(MOES_DP_CUE_RUN, 5);
+		check("cue_run 5 rejects (3 and 4 join, build 45)", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 		fstart(17); fvalue(MOES_DP_DENSITY, 101);
-		check("density 101 rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("density 101 rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 		fstart(18); fvalue(MOES_DP_INDEX, 256);
-		check("index 256 rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("index 256 rejects", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 		fstart(19); fvalue(MOES_DP_INDEX, 255);
-		check("index 255 (none) accepts", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_OK && f.index == 255);
+		check("index 255 (none) accepts", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_OK && f.index == 255);
 	}
 
 	printf("=== sentinels ===\n");
 	{
 		fstart(20); fvalue(MOES_DP_HUE, 360);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("hue 360 means follow", st == MOES_FXW_OK && f.hue == MOES_FX_HUE_FOLLOW);
 		fstart(21); fvalue(MOES_DP_HUE, 359);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("hue 359 is explicit", st == MOES_FXW_OK && f.hue == 359);
 		fstart(22); fvalue(MOES_DP_LEVEL, 255);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("level 255 means follow", st == MOES_FXW_OK && f.level == MOES_FX_LEVEL_FOLLOW);
 		fstart(23); fvalue(MOES_DP_LEVEL, 0);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("level 0 is an explicit blackout, not follow", st == MOES_FXW_OK && f.level == 0);
 	}
 
 	printf("=== malformed structure is rejected without reading past the end ===\n");
 	{
 		fstart(24);
-		check("seq only is malformed", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_MALFORMED);
+		check("seq only is malformed", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_MALFORMED);
 		fstart(25); fvalue(MOES_DP_SPEED, 50);
-		check("a truncated value is malformed", moes_fxWireParse(frame, flen - 1, EF_MAX, &f, cueFn, NULL) == MOES_FXW_MALFORMED);
+		check("a truncated value is malformed", moes_fxWireParse(frame, flen - 1, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_MALFORMED);
 		/* The build-26 overflow: len16 0xFFFF must not wrap the bound. */
 		fstart(26);
 		frame[flen++] = MOES_DP_SPEED; frame[flen++] = MOES_DPT_VALUE; frame[flen++] = 0xFF; frame[flen++] = 0xFF;
 		frame[flen++] = 50;
-		check("len 0xFFFF is malformed, not a 4-byte read past the ASDU", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_MALFORMED);
+		check("len 0xFFFF is malformed, not a 4-byte read past the ASDU", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_MALFORMED);
 		fstart(27);
 		frame[flen++] = MOES_DP_SPEED; frame[flen++] = MOES_DPT_VALUE; frame[flen++] = 0; frame[flen++] = 0;
-		check("a zero-length value is malformed", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_MALFORMED);
-		check("NULL payload is malformed", moes_fxWireParse(NULL, 10, EF_MAX, &f, cueFn, NULL) == MOES_FXW_MALFORMED);
+		check("a zero-length value is malformed", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_MALFORMED);
+		check("NULL payload is malformed", moes_fxWireParse(NULL, 10, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_MALFORMED);
 	}
 
 	printf("=== cue-list upload ===\n");
@@ -193,7 +194,7 @@ int main(void)
 		cueEntry(raw + 1 + 18, 33500, 0, 0, 400, 0xFF, 0, 20);
 		cueCalls = 0;
 		fstart(28); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("a frame of only cue loads is EMPTY (nothing to apply)", st == MOES_FXW_EMPTY);
 		check("the load callback ran once", cueCalls == 1);
 		check("start index 5", cueStart == 5);
@@ -209,21 +210,24 @@ int main(void)
 		/* load + run in one frame: the load is applied during the parse, the
 		 * run comes back in the frame */
 		fstart(29); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw); fenum(MOES_DP_CUE_RUN, 1);
-		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("load + run is OK with cue_run present", st == MOES_FXW_OK && (f.present & MOES_FXF_CUE_RUN) && f.cueRun == 1);
 
-		raw[0] = 30;   /* 30 + 3 > 32 */
+		raw[0] = 61;   /* 61 + 3 = 64 */
 		fstart(30); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
-		check("a load past the 32-entry table is INVALID", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("a load up to the last of 64 entries is accepted", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_EMPTY);
+		raw[0] = 62;   /* 62 + 3 > 64 */
+		fstart(30); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
+		check("a load past the 64-entry table is INVALID", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 		raw[0] = 0;
 		fstart(31); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw - 1);
-		check("a load that is not whole entries is INVALID", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("a load that is not whole entries is INVALID", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 		cueAccept = 0;
 		fstart(32); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
-		check("a load the engine refuses rejects the frame", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_INVALID);
+		check("a load the engine refuses rejects the frame", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
 		cueAccept = 1;
 		fstart(33); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
-		check("a load with no callback rejects the frame", moes_fxWireParse(frame, flen, EF_MAX, &f, NULL, NULL) == MOES_FXW_INVALID);
+		check("a load with no callback rejects the frame", moes_fxWireParse(frame, flen, EF_MAX, &f, NULL, NULL, &err) == MOES_FXW_INVALID);
 		{
 			/* Six entries per frame is what the converter sends: prove it fits. */
 			unsigned char big[1 + 6 * MOES_FX_CUE_WIRE_LEN];
@@ -231,7 +235,7 @@ int main(void)
 			fstart(34); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, big, sizeof big);
 			printf("  six entries per upload frame = %u bytes on the wire\n", flen);
 			check("six entries per frame stay under the group-broadcast payload", flen <= 80);
-			check("six entries parse", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL) == MOES_FXW_EMPTY && cueN == 6);
+			check("six entries parse", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_EMPTY && cueN == 6);
 		}
 	}
 
@@ -250,7 +254,7 @@ int main(void)
 		 * build 43 cue_slots) is a datapoint the parser knows, so the report must
 		 * parse back through the same code path with the same values. Strip the
 		 * two trailing report-only datapoints (5 bytes each) for that round trip. */
-		st = moes_fxWireParse(buf, n - 10, EF_MAX, &back, cueFn, NULL);
+		st = moes_fxWireParse(buf, n - 10, EF_MAX, &back, cueFn, NULL, &err);
 		check("report parses back", st == MOES_FXW_OK);
 		check("effect round-trips", back.effect == 12);
 		check("speed round-trips", back.speed == 80);
@@ -268,7 +272,7 @@ int main(void)
 		check("too small a buffer yields 0, never a truncated report", moes_fxWireReportBuild(buf, 40, 0, &st0) == 0);
 		st0.hue = 220;
 		n = moes_fxWireReportBuild(buf, sizeof buf, 1, &st0);
-		st = moes_fxWireParse(buf, n - 10, EF_MAX, &back, cueFn, NULL);
+		st = moes_fxWireParse(buf, n - 10, EF_MAX, &back, cueFn, NULL, &err);
 		check("explicit hue round-trips", st == MOES_FXW_OK && back.hue == 220);
 	}
 
@@ -279,20 +283,20 @@ int main(void)
 		moes_fxReport_t st;
 
 		fstart(40); fvalue(MOES_DP_CUE_SAVE, 2);
-		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("cue_save 2 parses OK", pst == MOES_FXW_OK && f.present == MOES_FXF_CUE_SAVE && f.cueSave == 2);
 
 		fstart(41); fvalue(MOES_DP_CUE_RECALL, 1); fenum(MOES_DP_CUE_RUN, 1);
-		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("recall + run in one frame parses OK", pst == MOES_FXW_OK && f.present == (MOES_FXF_CUE_RECALL | MOES_FXF_CUE_RUN) && f.cueRecall == 1 && f.cueRun == 1);
 		check("recall + run fits one group frame", flen <= 76);
 
 		fstart(42); fvalue(MOES_DP_CUE_SAVE, 4);
-		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("slot 4 is INVALID (four slots, 0..3)", pst == MOES_FXW_INVALID);
 
 		fstart(43); fvalue(MOES_DP_CUE_SAVE, 0); fvalue(MOES_DP_CUE_RECALL, 1);
-		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL);
+		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("save and recall together are INVALID", pst == MOES_FXW_INVALID);
 
 		memset(&st, 0, sizeof st);
@@ -310,6 +314,119 @@ int main(void)
 		check("report carries cue_slots", seen);
 		check("report still fits its declared maximum", rlen <= MOES_FX_REPORT_MAX_LEN);
 		printf("  report is %u bytes of %u\n", rlen, (unsigned)MOES_FX_REPORT_MAX_LEN);
+	}
+
+	printf("=== build 45: new datapoints, their limits, and why a frame was refused ===\n");
+	{
+		static const struct { unsigned char dp; unsigned int ok, bad; } limit[] = {
+			{ MOES_DP_DIMMER, 100, 101 }, { MOES_DP_POSITION, 65535, 65536 }, { MOES_DP_COLOUR_FADE, 65535, 65536 },
+			{ MOES_DP_STYLE, 3, 4 }, { MOES_DP_CUE_RUN, 4, 5 }, { MOES_DP_STROBE, 0xFE640FA0u, 0xFE650FA0u },
+			{ MOES_DP_STROBE, 0, 0xFF320FA0u }, { MOES_DP_SPEED, 1, 0 }, { MOES_DP_SPREAD, 359, 360 },
+		};
+		static const unsigned char reportOnly[] = { MOES_DP_CUE_COUNT, MOES_DP_CUE_SLOTS, MOES_DP_CUE_CRC, MOES_DP_SLOT_CRCS, MOES_DP_ERROR, 0x6D, 0x8A };
+		unsigned int i;
+
+		for(i = 0; i < sizeof limit / sizeof limit[0]; i++){
+			fstart(50); fvalue(limit[i].dp, limit[i].ok);
+			st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
+			check("the largest good value is accepted, with no error", st == MOES_FXW_OK && err.reason == MOES_FXE_NONE && err.dp == 0);
+			fstart(51); fenum(MOES_DP_EFFECT, 2); fvalue(limit[i].dp, limit[i].bad);
+			st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
+			check("one beyond is refused, and the error names the datapoint",
+				  st == MOES_FXW_INVALID && err.reason == MOES_FXE_VALUE && err.dp == limit[i].dp);
+		}
+		for(i = 0; i < sizeof reportOnly; i++){
+			fstart(52); fvalue(reportOnly[i], 0);
+			st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
+			check("an id nobody may write is refused as unknown", st == MOES_FXW_INVALID && err.reason == MOES_FXE_UNKNOWN && err.dp == reportOnly[i]);
+		}
+
+		fstart(53); fvalue(MOES_DP_STROBE, 0xC8501388u); fvalue(MOES_DP_SEED, 0xDEADBEEFu); fvalue(MOES_DP_DIMMER, 20);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
+		check("strobe is level, speed, ms", st == MOES_FXW_OK && f.strobeLevel == 200 && f.strobeSpeed == 80 && f.strobeMs == 5000);
+		check("all 32 bits of a seed arrive", f.seed == 0xDEADBEEFu && f.dimmer == 20);
+		check("none of them is an action", (f.present & MOES_FXF_ACTIONS) == 0);
+
+		fstart(54); fvalue(MOES_DP_SPEED, 50);
+		st = moes_fxWireParse(frame, flen - 1, EF_MAX, &f, cueFn, NULL, &err);
+		check("a cut frame says malformed", st == MOES_FXW_MALFORMED && err.reason == MOES_FXE_MALFORMED);
+		fstart(55); fvalue(MOES_DP_CUE_SAVE, 0); fvalue(MOES_DP_CUE_RECALL, 1);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
+		check("save with recall names cue_save", st == MOES_FXW_INVALID && err.reason == MOES_FXE_VALUE && err.dp == MOES_DP_CUE_SAVE);
+
+		/* a complete start of a stored show, everything new included */
+		fstart(56); fvalue(MOES_DP_DELAY, 1500); fvalue(MOES_DP_SEED, 12345); fvalue(MOES_DP_DIMMER, 20);
+		fvalue(MOES_DP_CUE_RECALL, 0); fvalue(MOES_DP_POSITION, 0); fenum(MOES_DP_TAKEOVER, 1); fenum(MOES_DP_CUE_RUN, 1);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
+		check("a whole start fits one group frame", st == MOES_FXW_OK && flen <= 76);
+	}
+
+	printf("=== build 45: list entries that set a datapoint or draw lamps ===\n");
+	{
+		static const unsigned char settable[] = {
+			MOES_DP_SPEED, MOES_DP_PHASE, MOES_DP_HUE, MOES_DP_SAT, MOES_DP_SPREAD, MOES_DP_LEVEL, MOES_DP_DURATION,
+			MOES_DP_TAKEOVER, MOES_DP_DENSITY, MOES_DP_STROBE, MOES_DP_COLOUR_FADE, MOES_DP_STYLE,
+		};
+		unsigned char w[MOES_FX_CUE_WIRE_LEN] = { 0x12, 0x34, MOES_FX_CUE_KIND_SET, 0, 0, 0, 0, 1, 0 };
+		unsigned char raw[1 + 2 * MOES_FX_CUE_WIRE_LEN];
+		moes_fxDraw_t d;
+		unsigned int dp, i, known;
+
+		for(dp = 0; dp < 256u; dp++){
+			for(known = i = 0; i < sizeof settable; i++){ known |= (settable[i] == dp); }
+			w[3] = (unsigned char)dp;
+			if((moes_fxCueValid(w, EF_MAX) != 0) != (known != 0)){
+				printf("  datapoint 0x%02X\n", dp);
+				check("a list may set exactly the listed datapoints", 0);
+			}
+		}
+		w[3] = MOES_DP_SPREAD; w[6] = 0x01; w[7] = 0x67;
+		check("the value is four bytes, big-endian", moes_fxCueSet(w, EF_MAX, &f) && f.present == MOES_FXF_SPREAD && f.spread == 359);
+		w[7] = 0x68;
+		check("a value out of range spoils the entry", !moes_fxCueValid(w, EF_MAX));
+
+		w[2] = MOES_FX_CUE_KIND_DRAW; w[3] = 6; w[4] = 18; w[5] = 0x12; w[6] = 7; w[7] = 9; w[8] = 0;
+		check("a draw decodes", moes_fxCueDraw(w, &d) && d.first == 6 && d.last == 18 && d.min == 1 && d.max == 2 &&
+			  d.number == 7 && d.time100 == 9 && d.speed == 0);
+		w[5] = 0x21; check("no draw with more at least than at most", !moes_fxCueValid(w, EF_MAX));
+		w[5] = 0x00; check("no draw of nobody", !moes_fxCueValid(w, EF_MAX));
+		w[5] = 0x0F; check("no draw of more lamps than there are", !moes_fxCueValid(w, EF_MAX));
+		w[5] = 0x0D; check("all of them is fine", moes_fxCueValid(w, EF_MAX));
+		w[7] = 0;    check("no draw of no time", !moes_fxCueValid(w, EF_MAX));
+		w[7] = 9; w[8] = 101; check("no draw at speed 101", !moes_fxCueValid(w, EF_MAX));
+		w[8] = 100; w[3] = 19; check("no draw from a range that is upside down", !moes_fxCueValid(w, EF_MAX));
+		w[3] = 0; w[4] = 255; check("no draw of 255, which is no index", !moes_fxCueValid(w, EF_MAX));
+
+		raw[0] = 10;
+		cueEntry(raw + 1, 0, 12, 80, 220, 100, 254, 0);
+		cueEntry(raw + 10, 100, 12, 101, 220, 100, 254, 0);
+		cueCalls = 0;
+		fstart(60); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
+		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
+		check("a bad entry refuses the upload before anything is stored", st == MOES_FXW_INVALID && cueCalls == 0);
+		check("and the error names it", err.reason == MOES_FXE_CUE && err.dp == MOES_DP_CUE_LOAD && err.detail == 11);
+	}
+
+	printf("=== build 45: checksum and the second report ===\n");
+	{
+		moes_fxReport2_t r = { 0x01020304u, { 0x11121314u, 0, 0x31323334u, 0x41424344u }, 20, 3, 1500, { MOES_FXE_INCOMPLETE, 0, 17 } };
+		static const unsigned char want[] = {
+			0x12, 0x34,
+			MOES_DP_CUE_CRC, 2, 0, 4, 1, 2, 3, 4,
+			MOES_DP_DIMMER, 2, 0, 1, 20,
+			MOES_DP_COLOUR_FADE, 2, 0, 2, 0x05, 0xDC,
+			MOES_DP_STYLE, 5, 0, 1, 3,
+			MOES_DP_ERROR, 0, 0, 3, MOES_FXE_INCOMPLETE, 0, 17,
+			MOES_DP_SLOT_CRCS, 0, 0, 16, 0x11, 0x12, 0x13, 0x14, 0, 0, 0, 0, 0x31, 0x32, 0x33, 0x34, 0x41, 0x42, 0x43, 0x44,
+		};
+		unsigned char buf[MOES_FX_REPORT_MAX_LEN];
+
+		check("CRC-32 is the common one", moes_fxCrc32((const unsigned char *)"123456789", 9) == 0xCBF43926u);
+		check("of nothing it is 0", moes_fxCrc32((const unsigned char *)"", 0) == 0);
+		check("the second report, byte for byte",
+			  moes_fxWireReport2Build(buf, sizeof buf, 0x1234, &r) == sizeof want && !memcmp(buf, want, sizeof want));
+		check("it needs its whole length", moes_fxWireReport2Build(buf, sizeof want - 1, 0, &r) == 0 &&
+			  moes_fxWireReport2Build(buf, sizeof want, 0, &r) == sizeof want);
 	}
 
 	if(failures){

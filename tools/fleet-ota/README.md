@@ -3,7 +3,9 @@
 `moes_fleet_ota.sh` updates many MOES TS0505B fixtures that already run this
 firmware to a newer build, over the air, one fixture at a time, through
 zigbee2mqtt. It is the script that carried a 49-fixture house through builds
-37, 40, 43 and 44, with the house-specific parts turned into arguments.
+37, 40, 43 and 44, with the house-specific parts turned into arguments. (Build 48
+went out with another tool, which knows that house's circuits and reads its power
+meters after each fixture; this one now asks for the same fast transfer.)
 
 It is **custom-to-custom only**. Converting a stock fixture is a different
 procedure with a rejoin and a permit-join window; see
@@ -45,14 +47,14 @@ tool refuses a CONVERT image by name.
 
 ```sh
 # see the queue, touch nothing
-./moes_fleet_ota.sh --url http://127.0.0.1:8093/6464-0395-112c3003-light_TS0505B-b44.zigbee \
-    --build v1.44s3.3 --date "20260917 06:48" --dry-run
+./moes_fleet_ota.sh --url http://127.0.0.1:8093/6464-0395-11303003-light_TS0505B-b48.zigbee \
+    --build v1.48s3.3 --date "20261226 20:34" --dry-run
 
 # run it detached, log in the current directory
-nohup ./moes_fleet_ota.sh --url http://127.0.0.1:8093/6464-0395-112c3003-light_TS0505B-b44.zigbee \
-    --build v1.44s3.3 --date "20260917 06:48" \
-    --sha 9d322d37c41f87abe3ac3335c4afbbbd681d157bffc87b1631eced502ebca762 \
-    --gate turnon --exclude "0xa4c1380f1e2d3c4b" > fleet-ota.nohup 2>&1 &
+nohup ./moes_fleet_ota.sh --url http://127.0.0.1:8093/6464-0395-11303003-light_TS0505B-b48.zigbee \
+    --build v1.48s3.3 --date "20261226 20:34" \
+    --sha debef8e9e46de84b540c137be910af61e2d56702f6eaa8ac1f97afd0373da814 \
+    --gate report --exclude "0xa4c1380f1e2d3c4b" > fleet-ota.nohup 2>&1 &
 ```
 
 `--build` is the `swBuildId` the image reports. `--date` is its `dateCode`, the
@@ -98,9 +100,16 @@ with-on-off "level 20 over 2 s" turn-on and requires it to read back ON, which
 is the build 44 fix; on build 43 that command leaves the light dark. Either
 failure stops the run before it touches the rest.
 
-Expect 20 to 40 minutes per fixture. zigbee2mqtt's `image_block_response_delay`
-is not worth lowering: measured, a smaller delay was six times slower, because
-the fixture's flash writes set the pace.
+**Expect about five to eight minutes per fixture that runs build 44 or older, and four
+from build 45 on.** The transfer itself is 3 to 6 minutes and 1½ minutes; the rest is the
+tool waiting for a forced interview. That is with `--delay 1`, the default: zigbee2mqtt's
+`image_block_response_delay`, the pause between two blocks, sent along with every
+request. At zigbee2mqtt's own 250 ms the same update takes 20 to 60 minutes.
+
+(This paragraph used to say that a smaller delay was not worth it, "measured, six times
+slower, because the fixture's flash writes set the pace". That was wrong. 48 fixtures
+were updated with a delay of 1 ms on 2026-12-26 without one failed transfer.) On a weak
+network try `--delay 50`. `0` does not mean "none": zigbee2mqtt takes it for "not set".
 
 ## Rules learned the hard way
 

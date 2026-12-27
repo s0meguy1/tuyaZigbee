@@ -13,6 +13,7 @@ check: test_nvheal
 
 test_nvheal: test_nvheal.c ../../light/moes_nvheal.c \
              ../../light/moes_nvheal.h ../../light/moes_nvitems.h \
+             ../../light/moes_bootmark.h \
              shim/tl_common.h shim/zb_api.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ test_nvheal.c ../../light/moes_nvheal.c
 

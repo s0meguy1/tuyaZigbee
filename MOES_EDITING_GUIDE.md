@@ -26,7 +26,7 @@ image is byte-valid, and the damage only appears after it is deployed.
 prebuilt `libzb_router.a` and runs from `zb_init()`, which `stack_init()`
 calls. Anything earlier is operating on an uninitialized NV subsystem.
 
-We enabled `factoryRst_init()` (for the 3-power-cycle pairing gesture) and
+We enabled `factoryRst_init()` (for the power-cycle pairing gesture) and
 placed it *before* `stack_init()`. It restores a power-cycle counter from
 NV, writes it back, and schedules a `TL_ZB_TIMER`. Reading uninitialized NV
 returned a garbage count `>= 3`, so about two seconds into **every** boot
@@ -76,32 +76,31 @@ fixture, still live in the tree after the v1.2 fix. If you ever want the
 buttons back, you must add the pin configuration **and** set the macro —
 both, never one.
 
-### 0.2 Rescue mode
+### 0.2 The boot-storm flag ("rescue")
 
-`light/moes_rescue.{c,h}` counts consecutive boots that never reached a stable
-state. The first six such boots park the counter at the threshold
-(`MOES_RESCUE_FAIL_THRESHOLD`, 6); the seventh latches rescue mode and brings
-the light up doing nothing but joining the network and servicing the OTA
-cluster. **Do not remove it, and do not add work to the rescue path.** It is the only thing standing between an application bug and a
-ladder. Full design, failure modes and test plan in `FALLBACK_DESIGN.md`;
-`tools/rescue_hosttest/` exercises the state machine on a PC (`make check`).
+`light/moes_rescue.{c,h}` counts starts that did not last a minute and followed
+another one that did not either. At six (`MOES_RESCUE_FAIL_THRESHOLD`) it sets a
+flag, and the flag does two things: the lamp asks for an update every few minutes
+instead of every six hours, and its join blink has five pulses instead of two.
+
+**Nothing else, and it must stay that way.** Until build 17 a flagged lamp was dim,
+deaf and skipped its own initialisation; on 2026-08-29 that held a healthy fixture
+hostage for half an hour. Since build 18 a lamp always starts complete and answers
+from the first second. `FALLBACK_DESIGN.md` has the original design and its
+history; `tools/rescue_hosttest/` runs the state machine on a PC (`make check`).
 
 The hooks are small and easy to delete by accident. They are:
 
 | file | hook |
 |---|---|
-| `light/tuyaLight.c` | `moes_rescueBootCheck()` right after `stack_init()`; skips `factoryRst_init()`, `light_adjust()`, `factoryRst_handler()`, `tuyaLightAttrsChk()` |
-| `light/tuyaLightCtrl.c` | `light_fresh()` and `light_blink_start()` return immediately |
-| `light/light_effects.c` | `lightFx_start()` refuses anything but `MOES_EF_STEADY` |
-| `light/zcl_tuyaMfg.c` | the `0xEF00` command handler rejects everything |
-| `light/zb_appCb.c` | starts the stable clock on join; shortens the OTA poll |
-| `common/factory_reset.c` | `moes_rescueClear()` when the 3-power-cycle gesture completes |
+| `light/tuyaLight.c` | `moes_rescueBootCheck()` right after `stack_init()`, before anything else writes settings |
+| `light/zb_appCb.c` | starts the stable clock on join; the update interval; the five pulses |
+| `common/factory_reset.c` | `moes_rescueClear()` when the power-cycle gesture completes |
+| `light/moes_health.c` | `moes_rescuePrevYoung()`: a lamp in a storm writes its health record later |
 
-Two invariants to preserve if you touch it:
-
-* the probation write must stay **after `stack_init()`** (§0), and
-* a boot that *latches* rescue mode must **not** write NV — that is what bounds
-  flash wear in a permanent loop to a total of six writes.
+To preserve if you touch it: the write of the counter must stay **after
+`stack_init()`** (§0), and flash wear in a permanent loop has to stay bounded, as
+described in `moes_rescue.h`.
 
 ## 1. The four invariants. Break one and the fleet is unrecoverable.
 
@@ -247,9 +246,11 @@ These are the parts you probably came here to edit:
   pure `light/moes_fxrate.c`, and both have host suites
   (`tools/fxwire_hosttest`, `tools/fxrate_hosttest`) that run the real files.
   Add a datapoint there first and the test will tell you what you broke.
-* **Colour maths** in `light/tuyaLightCtrl.c`: `hsvToRGB`,
-  `temperatureToCW`, the gamma in `moes_outSet`, the `gmw*` white-balance
-  trim. Worst case the light looks wrong and you push another update.
+* **Colour maths**: `light/moes_color.c` (hue, saturation, x/y), `light/moes_dim.c`
+  (brightness curve, cool/warm split) and the `moes_drive*` functions in
+  `light/tuyaLightCtrl.c`. Worst case the light looks wrong and you push another
+  update. `tools/lamp_hosttest` runs the whole light code on a PC and shows what
+  the five LEDs do; try a change there first.
 * **`device_config/light_ts0505b.h`** pin map, PWM frequency, effect tick —
   but see §4.1 before touching pins.
 * **z2m converters** in `converters/`. Not firmware at all; instant to
@@ -295,7 +296,8 @@ the boot path produces nonsense pins on a device you cannot reach.
 
 ### 4.5 Reboots and the factory-reset counter
 
-Three power cycles factory-reset the light (stock behaviour, `rstnum:3`).
+Five quick power cycles, each on for 0.5 to 2 s, factory-reset the light
+(`FACTORY_RESET_*` in `device_config/light_ts0505b.h`; three until build 44).
 Any *deliberate* reboot must call `moes_resetSkipNextBoot()` first, and the
 skip path must also clear the counter — otherwise a stale count survives and
 one later power cycle trips an unexpected reset.

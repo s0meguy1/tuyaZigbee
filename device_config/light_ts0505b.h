@@ -20,8 +20,9 @@
  * configuration selectors, not physical ZT3L pad numbers. The values below
  * are compiled wiring; do not use the JSON selectors to wire a carrier.
  *
- * There is no button and no status LED on this board: pairing is the
- * stock 3-power-cycle gesture (factory_reset.c), reporting shows state.
+ * There is no button and no status LED on this board: pairing is a gesture
+ * with the wall switch, five quick power cycles (factory_reset.c), reporting
+ * shows state.
  *
  * @date    2026
  *******************************************************************************************************/
@@ -101,7 +102,7 @@ extern "C" {
 #define LED_POWER                           NULL
 #define LED_PERMIT                          NULL
 
-/* No buttons: the stock gesture (3 power cycles) pairs/resets. The key
+/* No buttons: five quick power cycles pair/reset (see below). The key
  * scan tables still need the VK ids so app_ui.c and drv_keyboard.c compile;
  * nothing on this board can press them.
  *
@@ -137,11 +138,15 @@ extern "C" {
 	#define DEBUG_INFO_TX_PIN               GPIO_PB1
 #endif
 
-/* factory reset: stock rstnum:3 (3 power cycles within the window). The
- * migration/OTA reboot paths set a "don't count next boot" flag so soft
- * resets never feed the counter. */
-#define FACTORY_RESET_POWER_CNT_THRESHOLD   3
-#define FACTORY_RESET_TIMEOUT               2   /* seconds between cycles */
+/* Factory reset: five power-ups in a row, each on for half a second to two
+ * seconds; the fifth stays on. Stock Tuya, and we until build 44, took three and
+ * counted any flicker, so storms wiped lamps (six on 2026-10-01, most of a
+ * kitchen on 2026-10-20 and 21). Keep it below MOES_RESCUE_FAIL_THRESHOLD
+ * (moes_rescue.h, checked in moes_rescue.c). The migration/OTA reboot paths set a
+ * "don't count next boot" flag so soft resets never feed the counter. */
+#define FACTORY_RESET_POWER_CNT_THRESHOLD   5
+#define FACTORY_RESET_TIMEOUT               2   /* s: a power-up that lasts longer ends the count */
+#define FACTORY_RESET_MIN_ON_MS             500 /* ms: a shorter one does not count */
 
 /* Effect engine */
 #define MOES_EFFECTS_MAX                    16  /* effect ids 0..15 */

@@ -284,7 +284,7 @@
  	u16 readIdxNum = 4;
 --- a/tl_zigbee_sdk/proj/os/ev_timer.c
 +++ b/tl_zigbee_sdk/proj/os/ev_timer.c
-@@ -39,9 +39,92 @@
+@@ -39,9 +39,94 @@
  static u32 prevSysTick = 0;
  static u32 remSysTick = 0;
  
@@ -299,6 +299,8 @@
 + * SDK but retain the upstream timer behaviour (light/CMakeLists.txt enforces
 + * that split at target selection). */
 +#if MOES_TS0505B
++static u8 ev_timer_peak = 0;	//the most slots in use since the start, for the lamp's health report
++
 +#define EV_TIMER_LIST_STATIC_NODES 2
 +#define EV_TIMER_LIST_MAX_NODES    (TIMER_EVENT_NUM + EV_TIMER_LIST_STATIC_NODES)
 +static bool ev_timer_listCorruptLatched = FALSE;
@@ -377,7 +379,37 @@
  }
  
  void ev_timer_setPrevSysTick(u32 tick)
-@@ -87,15 +170,28 @@
+@@ -64,12 +149,29 @@
+ 		if(ev_timer.timerEventPool.evt[i].used == 0){
+ 			ev_timer.timerEventPool.evt[i].used = 1;
+ 			ev_timer.timerEventPool.used_num++;
++#if MOES_TS0505B
++			if(ev_timer.timerEventPool.used_num > ev_timer_peak){
++				ev_timer_peak = ev_timer.timerEventPool.used_num;
++			}
++#endif
+ 			return &ev_timer.timerEventPool.evt[i];
+ 		}
+ 	}
+ 
+ 	return NULL;
+ }
++
++#if MOES_TS0505B
++u8 ev_timer_poolUsed(void)
++{
++	return ev_timer.timerEventPool.used_num;
++}
++
++u8 ev_timer_poolPeak(void)
++{
++	return ev_timer_peak;
++}
++#endif
+ 
+ void ev_timer_poolDelUpdate(ev_timer_event_t *evt)
+ {
+@@ -87,15 +189,28 @@
  void ev_timer_nearestUpdate(void)
  {
  	ev_timer_event_t *timerEvt = ev_timer.timer_head;
@@ -406,7 +438,7 @@
  }
  
  bool ev_timer_enough(void)
-@@ -108,6 +204,13 @@
+@@ -108,6 +223,13 @@
  
  bool ev_timer_exist(ev_timer_event_t *evt)
  {
@@ -420,7 +452,7 @@
  	ev_timer_event_t *timerEvt = ev_timer.timer_head;
  
      while(timerEvt){
-@@ -117,6 +220,7 @@
+@@ -117,6 +239,7 @@
          timerEvt = timerEvt->next;
      }
      return FALSE;
@@ -428,7 +460,7 @@
  }
  
  void ev_on_timer(ev_timer_event_t *evt, u32 timeout)
-@@ -130,6 +234,30 @@
+@@ -130,6 +253,30 @@
  
  	u32 r = drv_disable_irq();
  
@@ -459,7 +491,7 @@
  	ev_timer_event_t *out = NULL;
  
  	LIST_EXIST(ev_timer.timer_head, evt, out);
-@@ -142,6 +270,7 @@
+@@ -142,6 +289,7 @@
  		evt->timeout = evt->period;
  		LIST_ADD(ev_timer.timer_head, evt);
  	}
@@ -467,7 +499,7 @@
  
  	ev_timer_nearestUpdate();
  
-@@ -155,6 +284,33 @@
+@@ -155,6 +303,33 @@
  		return;
  	}
  
@@ -501,7 +533,7 @@
  	ev_timer_event_t *out = NULL;
  	LIST_EXIST(ev_timer.timer_head, evt, out);
  	if(!out){
-@@ -170,6 +326,7 @@
+@@ -170,6 +345,7 @@
  	ev_timer_nearestUpdate();
  
  	drv_restore_irq(r);
@@ -509,7 +541,7 @@
  }
  
  ev_timer_event_t *ev_timer_add(ev_timer_callback_t func, void *arg, u32 timeout)
-@@ -226,11 +383,27 @@
+@@ -226,11 +402,27 @@
  		return;
  	}
  
@@ -537,7 +569,7 @@
  		if(timerEvt->isRunning){
  			/* Elapsed time, including time that may be blocked. */
  			updateTimeMs = updateTime;
-@@ -257,8 +430,20 @@
+@@ -257,8 +449,20 @@
  {
  	ev_timer_event_t *timerEvt = ev_timer.timer_head;
  	ev_timer_event_t *prev_head = timerEvt;
@@ -558,7 +590,7 @@
  		if(timerEvt->timeout == 0){
  			s32 t = timerEvt->cb(timerEvt->data);
  
-@@ -271,9 +456,24 @@
+@@ -271,9 +475,24 @@
  				timerEvt->timeout = timerEvt->period;
  			}
  
@@ -583,7 +615,7 @@
  			}else{
  				timerEvt = timerEvt->next;
  			}
-@@ -306,6 +506,11 @@
+@@ -306,6 +525,11 @@
  		/* more than 1 ms. */
  		if(updateTime){
  			ev_timer_update(updateTime);
@@ -620,7 +652,71 @@
  	if(ZB_IEEE_ADDR_IS_INVALID(addr)){
 --- a/tl_zigbee_sdk/zigbee/ota/ota.c
 +++ b/tl_zigbee_sdk/zigbee/ota/ota.c
-@@ -160,6 +160,9 @@
+@@ -107,11 +107,62 @@
+ 
+ ev_timer_event_t otaTimer;
+ 
++/* ---- MOES (build 45): a page at a time ----
++ *
++ * The SDK asked for one block, waited for it and asked for the next: one round
++ * trip for every 48 bytes. Over a real hub (zigbee2mqtt, a coordinator on the
++ * network) that trip takes 45 to 60 ms however short the hub's own pause is, and
++ * a lost block cost a wait of five seconds. ZCL has a request for a whole page,
++ * upon which the hub sends block after block.
++ *
++ * A block that comes while one before it is missing waits here in RAM, and the
++ * missing one is asked for on its own, so a lost block costs one round trip and
++ * not the rest of the page. What is written to flash, summed up and remembered
++ * over a power cut is still the file from front to back, by the same code as
++ * before: ota_imageDataProcess().
++ *
++ * An answer carries the sequence number of the request it belongs to. That is
++ * how the lamp knows that the hub is done with an older request: zigbee2mqtt
++ * finishes a page before it looks at the next request, and keeps only one. */
++#define OTA_PAGE_BLOCKS				32
++#define OTA_PAGE_TRIES				3		//after so many without an answer: a hub without pages
++#define OTA_WAIT_FIRST_MS			2000
++#define OTA_WAIT_MIN_MS				400
++#define OTA_WAIT_MAX_MS				(OTA_MAX_IMAGE_BLOCK_RSP_WAIT_TIME * 1000)
++#define OTA_WAIT_AGAIN_MS			2500	//no longer than this from one try to the next, unless the hub is that slow
++#define OTA_SILENCE_MAX_MS			(OTA_MAX_IMAGE_BLOCK_RETRIES * OTA_WAIT_MAX_MS)
++#define OTA_USELESS_MAX_MS			3000
++
++typedef struct{
++	u32 start;			//file offset of the page
++	u32 end;
++	u32 have;			//its blocks that are here, a bit each
++	u32 reqStart;		//what the latest request is for
++	u32 reqEnd;
++	u32 eventTick;		//the last request or useful block
++	u32 usefulTick;		//the last useful block
++	u32 silenceMs;		//waits in a row that brought nothing
++	u16 waitMs;			//the wait that runs now
++	u16 spacingMs;		//from one block to the next, lately the longest
++	u8  block;			//bytes in a block
++	u8  reqSeq;			//sequence number of the latest request
++	bool reqPage;		//it was for a page
++	bool reqQueued;		//it waits at the hub behind an older one
++	bool pagesWork;		//this hub has answered a page request
++	u8  pageTries;		//page requests in a row that brought nothing, before that
++	u8  data[OTA_PAGE_BLOCKS][OTA_IMAGE_MAX_DATA_SIZE];
++}ota_page_t;
++
++static ota_page_t otaPage;
++
+ /**********************************************************************
+  * FUNCTIONS
+  */
+ void ota_queryNextImageReq(u8 dstEp, u16 dstAddr, u16 profileId);
+-void ota_imageBlockReq(u8 dstEp, u16 dstAddr, u16 profileId);
++static u8 ota_imageBlockReq(u32 offset, u16 size);
++static void ota_ask(u8 most);
++static void ota_pageInit(void);
++s32 ota_imageBlockRspWait(void *arg);
+ void ota_sendImageBlockReq(void *arg);
+ void ota_upgradeEndReqSend(ota_upgradeEndReq_t *req);
+ void ota_upgradeWait(u32 seconds);
+@@ -160,6 +211,9 @@
  
  		while(totalLen > 0){
  			wLen = (totalLen > 256) ? 256 : totalLen;
@@ -630,7 +726,7 @@
  			flash_read(sAddr, wLen, buf);
  			if(oft == 0){
  				buf[FLASH_TLNK_FLAG_OFFSET] = TL_IMAGE_START_FLAG;
-@@ -194,9 +197,69 @@
+@@ -194,9 +248,69 @@
  	flash_unlock();
  #endif
  
@@ -703,7 +799,328 @@
  #else
  	u32 baseAddr = 0;
  
-@@ -1450,8 +1513,20 @@
+@@ -307,6 +421,7 @@
+ 	memset((u8 *)&g_otaCtx, 0, sizeof(g_otaCtx));
+ 	memset((u8 *)&otaClientInfo, 0, sizeof(otaClientInfo));
+ 	memset((u8 *)&otaServerBinInfo, 0, sizeof(otaServerBinInfo));
++	ota_pageInit();
+ 
+ 	g_otaCtx.isOtaServer = (type == OTA_TYPE_SERVER) ? TRUE : FALSE;
+ 	g_otaCtx.simpleDesc = simpleDesc;
+@@ -489,7 +604,9 @@
+ 
+ 		if(otaClientInfo.clientOtaFlg == OTA_FLAG_INIT_DONE){
+ 			ota_queryNextImageReq(g_otaCtx.otaServerEpInfo.dstEp, g_otaCtx.otaServerEpInfo.dstAddr.shortAddr, g_otaCtx.otaServerEpInfo.profileId);
+-		}else{
++		}else if(zcl_attr_imageUpgradeStatus == IMAGE_UPGRADE_STATUS_DOWNLOAD_IN_PROGRESS){
++			/* MOES (build 45): an answer that comes late must not stop the timer of
++			 * an image that is complete and about to be installed. */
+ 			g_otaCtx.imageBlockRetry = 0;
+ 			ev_unon_timer(&otaTimer);
+ 			ota_sendImageBlockReq(NULL);
+@@ -551,7 +668,12 @@
+ void ota_queryStart(u16 seconds)
+ {
+ 	if(!g_otaCtx.isOtaServer){
+-		if(!ev_timer_exist(&otaTimer)){
++		/* MOES (build 45): not in the middle of a download, even when its timer is
++		 * not running at the moment. The lamp may find its network again just then,
++		 * and ota_askAgain() took this timer for the answer it was waiting for:
++		 * nobody asked for another block, and every later update was refused until
++		 * the next power cut. The end of the download comes here once more. */
++		if(!ev_timer_exist(&otaTimer) && (zcl_attr_imageUpgradeStatus == IMAGE_UPGRADE_STATUS_NORMAL)){
+ 			otaTimer.cb = ota_periodicQueryServerCb;
+ 			otaTimer.data = (void *)((u32)seconds);
+ 
+@@ -567,6 +689,15 @@
+ 
+ void ota_upgradeComplete(u8 status)
+ {
++	/* MOES (build 45): look at the staged image before anything is given up for
++	 * it. ota_mcuReboot() does not restart the lamp when the image is bad, and
++	 * the state of the download was gone by then: the lamp went on as it was,
++	 * believed that it had this version complete, and refused every further
++	 * attempt with it until the next power cut. */
++	if((status == ZCL_STA_SUCCESS) && !ota_newImageValid((mcuBootAddr) ? 0 : FLASH_ADDR_OF_OTA_IMAGE)){
++		status = ZCL_STA_INVALID_IMAGE;
++	}
++
+ 	/* shall free this buffer */
+ 	if(pOtaUpdateInfo){
+ 		ev_buf_free((u8 *)pOtaUpdateInfo);
+@@ -617,9 +748,53 @@
+ 	ota_upgradeComplete(ZCL_STA_ABORT);
+ }
+ 
++/* Wait for the next block: four times as long as they lately took, and longer
++ * after a wait that brought nothing. */
++static void ota_waitStart(void)
++{
++	u32 ms = otaPage.spacingMs ? (4 * (u32)otaPage.spacingMs) : OTA_WAIT_FIRST_MS;
++
++	if(ms < OTA_WAIT_MIN_MS){
++		ms = OTA_WAIT_MIN_MS;
++	}else if(ms > OTA_WAIT_MAX_MS){
++		ms = OTA_WAIT_MAX_MS;
++	}
++	for(u8 i = 0; (i < g_otaCtx.imageBlockRetry) && (ms < OTA_WAIT_AGAIN_MS); i++){
++		ms *= 2;
++		if(ms > OTA_WAIT_AGAIN_MS){
++			ms = OTA_WAIT_AGAIN_MS;
++		}
++	}
++
++	otaPage.waitMs = ms;
++	ev_unon_timer(&otaTimer);
++	otaTimer.cb = ota_imageBlockRspWait;
++	otaTimer.data = NULL;
++	ev_on_timer(&otaTimer, ms);
++}
++
++/* Nothing came. The request may be lost, the answer, or the hub has something
++ * else to do; one block is the cheapest way to find out. */
++static void ota_askAgain(void *arg)
++{
++	(void)arg;
++	if((zcl_attr_imageUpgradeStatus != IMAGE_UPGRADE_STATUS_DOWNLOAD_IN_PROGRESS) || ev_timer_exist(&otaTimer)){
++		return;		//it is over, or a block came after all
++	}
++	ota_ask(1);
++}
++
+ s32 ota_imageBlockRspWait(void *arg)
+ {
+-	if(++g_otaCtx.imageBlockRetry >= OTA_MAX_IMAGE_BLOCK_RETRIES){
++	otaPage.silenceMs += otaPage.waitMs;
++	if(g_otaCtx.imageBlockRetry < 0xff){
++		g_otaCtx.imageBlockRetry++;
++	}
++	if(otaPage.reqPage && !otaPage.pagesWork && (otaPage.pageTries < OTA_PAGE_TRIES)){
++		otaPage.pageTries++;
++	}
++
++	if(otaPage.silenceMs >= OTA_SILENCE_MAX_MS){
+ 		//send a failed upgrade end req
+ 		ota_upgradeEndReq_t req;
+ 
+@@ -639,21 +814,72 @@
+ 		 * */
+ 		TL_SCHEDULE_TASK(ota_imageBlockRspTimeout, NULL);  //ota_upgradeComplete(ZCL_STA_ABORT);
+ 	}else{
+-		//send another image block req
+-		TL_SCHEDULE_TASK(ota_sendImageBlockReq, NULL);
++		TL_SCHEDULE_TASK(ota_askAgain, NULL);
+ 	}
+ 
+ 	return -1;
+ }
+ 
++static bool ota_pageHas(u8 i)
++{
++	return ((otaPage.have >> i) & 1) ? TRUE : FALSE;
++}
++
++/* Ask for the first blocks that are missing from the page, `most` of them at the
++ * most, or for the next page when this one is complete. */
++static void ota_ask(u8 most)
++{
++	u32 next = zcl_attr_fileOffset;
++	u32 size;
++	u8 first, n = 0;
++
++	if(next >= g_otaCtx.downloadImageSize){
++		TL_SCHEDULE_TASK(ota_imageBlockRspTimeout, NULL);
++		return;
++	}
++	if((next < otaPage.start) || (next >= otaPage.end)){
++		otaPage.start = next;
++		otaPage.end = next + OTA_PAGE_BLOCKS * (u32)otaPage.block;
++		if(otaPage.end > g_otaCtx.downloadImageSize){
++			otaPage.end = g_otaCtx.downloadImageSize;
++		}
++		otaPage.have = 0;
++	}
++
++	first = (next - otaPage.start) / otaPage.block;
++	while((n < most) && (first + n < OTA_PAGE_BLOCKS) && !ota_pageHas(first + n) &&
++		  (next + n * (u32)otaPage.block < otaPage.end)){
++		n++;
++	}
++	if(otaPage.pageTries >= OTA_PAGE_TRIES){
++		n = 1;
++	}
++
++	size = n * (u32)otaPage.block;
++	if(size > otaPage.end - next){
++		size = otaPage.end - next;		//the end of the file; more than is left would never end at the hub
++	}
++	otaPage.reqPage = (n > 1);
++	otaPage.reqQueued = FALSE;
++	otaPage.reqStart = next;
++	otaPage.reqEnd = next + size;
++	otaPage.eventTick = clock_time();
++	otaPage.reqSeq = ota_imageBlockReq(next, size);
++	ota_waitStart();
++}
++
++/* A download begins, from the start or from where it was. */
++static void ota_pageInit(void)
++{
++	memset((u8 *)&otaPage, 0, sizeof(otaPage));
++	otaPage.block = OTA_IMAGE_MAX_DATA_SIZE;
++	otaPage.usefulTick = clock_time();
++	g_otaCtx.imageBlockRetry = 0;
++}
++
+ void sendImageBlockReq(void *arg)
+ {
+-	ota_imageBlockReq(g_otaCtx.otaServerEpInfo.dstEp, g_otaCtx.otaServerEpInfo.dstAddr.shortAddr, g_otaCtx.otaServerEpInfo.profileId);
+-
+-	//start a timer to wait image block rsp
+-	otaTimer.cb = ota_imageBlockRspWait;
+-	otaTimer.data = NULL;
+-	ev_on_timer(&otaTimer, OTA_MAX_IMAGE_BLOCK_RSP_WAIT_TIME * 1000);
++	ota_ask(OTA_PAGE_BLOCKS);
+ }
+ 
+ s32 ota_sendImageBlockReqDelay(void *arg)
+@@ -764,11 +990,13 @@
+ 
+ void ota_saveUpdateInfo2NV(void *arg)
+ {
+-	static u8 cnt = 0;
+-
+-	if((++cnt >= FLASH_WRITE_COUNT_GET(g_otaCtx.downloadImageSize)
+-		|| (zcl_attr_imageUpgradeStatus == IMAGE_UPGRADE_STATUS_DOWNLOAD_COMPLETE))){
+-		cnt = 0;
++	/* By bytes, since several blocks may be written at once. */
++	static u32 saved = 0;
++	u32 step = FLASH_WRITE_COUNT_GET(g_otaCtx.downloadImageSize) * OTA_IMAGE_MAX_DATA_SIZE;
++
++	if((zcl_attr_fileOffset < saved) || (zcl_attr_fileOffset - saved >= step)
++		|| (zcl_attr_imageUpgradeStatus == IMAGE_UPGRADE_STATUS_DOWNLOAD_COMPLETE)){
++		saved = zcl_attr_fileOffset;
+ 		nv_flashWriteNew(1, NV_MODULE_OTA, NV_ITEM_OTA_CODE, sizeof(ota_clientInfo_t), (u8 *)&otaClientInfo);
+ 	}
+ }
+@@ -1139,36 +1367,50 @@
+ 	zcl_ota_queryNextImageReqCmdSend(g_otaCtx.simpleDesc->endpoint, &dstEpInfo, FALSE, &req);
+ }
+ 
+-void ota_imageBlockReq(u8 dstEp, u16 dstAddr, u16 profileId)
+-{
+-	ota_imageBlockReq_t req;
+-	memset((u8 *)&req, 0, sizeof(req));
+-	req.fc = OTA_IMAGE_BLOCK_FC;
+-	req.manuCode = g_otaCtx.pOtaPreamble->manufacturerCode;
+-	req.imageType = g_otaCtx.pOtaPreamble->imageType;
+-	req.fileVer = zcl_attr_downloadFileVer;
+-	req.fileOffset = zcl_attr_fileOffset;
+-
+-	if(g_otaCtx.downloadImageSize - zcl_attr_fileOffset < OTA_IMAGE_MAX_DATA_SIZE){
+-		req.maxDataSize = g_otaCtx.downloadImageSize - zcl_attr_fileOffset;
+-	}else{
+-		req.maxDataSize = OTA_IMAGE_MAX_DATA_SIZE;
+-	}
+-
+-	if(req.fc & BLOCK_FC_BITMASK_MIN_PERIOD_PRESENT){
+-		req.blockReqDelay = zcl_attr_minBlockPeriod;
+-	}
+-
++/* Ask for `size` bytes of the file: one block, or a page of them. Returns the
++ * sequence number that the answers will carry. */
++static u8 ota_imageBlockReq(u32 offset, u16 size)
++{
+ 	epInfo_t dstEpInfo;
+ 	memset((u8 *)&dstEpInfo, 0, sizeof(dstEpInfo));
+ 	dstEpInfo.dstAddrMode = APS_SHORT_DSTADDR_WITHEP;
+-	dstEpInfo.dstAddr.shortAddr = dstAddr;
+-	dstEpInfo.dstEp = dstEp;
+-	dstEpInfo.profileId = profileId;
++	dstEpInfo.dstAddr.shortAddr = g_otaCtx.otaServerEpInfo.dstAddr.shortAddr;
++	dstEpInfo.dstEp = g_otaCtx.otaServerEpInfo.dstEp;
++	dstEpInfo.profileId = g_otaCtx.otaServerEpInfo.profileId;
+ 	dstEpInfo.txOptions |= APS_TX_OPT_ACK_TX;
+ 	dstEpInfo.txOptions |= g_otaCtx.otaServerEpInfo.txOptions;
+ 
+-	zcl_ota_imageBlockReqCmdSend(g_otaCtx.simpleDesc->endpoint, &dstEpInfo, FALSE, &req);
++	u8 seq = ZCL_SEQ_NUM;
++
++	if(size > otaPage.block){
++		ota_imagePageReq_t page;
++		memset((u8 *)&page, 0, sizeof(page));
++		page.manuCode = g_otaCtx.pOtaPreamble->manufacturerCode;
++		page.imageType = g_otaCtx.pOtaPreamble->imageType;
++		page.fileVer = zcl_attr_downloadFileVer;
++		page.fileOffset = offset;
++		page.maxDataSize = otaPage.block;
++		page.pageSize = size;
++		page.rspSpacing = zcl_attr_minBlockPeriod;
++
++		zcl_ota_imagePageReqSend(g_otaCtx.simpleDesc->endpoint, &dstEpInfo, FALSE, seq, &page);
++	}else{
++		ota_imageBlockReq_t req;
++		memset((u8 *)&req, 0, sizeof(req));
++		req.fc = OTA_IMAGE_BLOCK_FC;
++		req.manuCode = g_otaCtx.pOtaPreamble->manufacturerCode;
++		req.imageType = g_otaCtx.pOtaPreamble->imageType;
++		req.fileVer = zcl_attr_downloadFileVer;
++		req.fileOffset = offset;
++		req.maxDataSize = size;
++		if(req.fc & BLOCK_FC_BITMASK_MIN_PERIOD_PRESENT){
++			req.blockReqDelay = zcl_attr_minBlockPeriod;
++		}
++
++		zcl_ota_imageBlockReqSend(g_otaCtx.simpleDesc->endpoint, &dstEpInfo, FALSE, seq, &req);
++	}
++
++	return seq;
+ }
+ 
+ void ota_upgradeEndReqSend(ota_upgradeEndReq_t *req)
+@@ -1402,6 +1644,8 @@
+ 		//stop server query start timer
+ 		ev_unon_timer(&otaTimer);
+ 
++		ota_pageInit();
++
+ #if FLASH_PROTECT_ENABLE
+ 		flash_unlock();
+ #endif
+@@ -1409,7 +1653,8 @@
+ 		if( g_otaCtx.downloadImageSize == pQueryNextImageRsp->imageSize &&
+ 			zcl_attr_imageTypeID == pQueryNextImageRsp->imageType &&
+ 			zcl_attr_downloadFileVer == pQueryNextImageRsp->fileVer &&
+-			zcl_attr_fileOffset > 4096){
++			zcl_attr_fileOffset > 4096 &&
++			zcl_attr_fileOffset <= pQueryNextImageRsp->imageSize){	//MOES (build 45): see below
+ 			/* OTA from offset xxxx */
+ 
+ 			if(otaClientInfo.offset == g_otaCtx.downloadImageSize){
+@@ -1424,7 +1669,7 @@
+ 						flash_read(baseAddr + otaClientInfo.otaElementLen - otaClientInfo.otaElementInfo2 - 4, 4, (u8 *)&crcReceived);
+ 
+ 						/* if CRC is correct, exit and reboot directly, or restart OTA from 0 */
+-						if(crcReceived == otaClientInfo.crcValue){
++						if((crcReceived == otaClientInfo.crcValue) && ota_newImageValid(baseAddr)){
+ 							ota_upgradeComplete(ZCL_STA_SUCCESS);
+ 
+ 							return ZCL_STA_SUCCESS;
+@@ -1441,6 +1686,13 @@
+ 			}
+ 		}
+ 
++		/* MOES (build 45): what is stored about an earlier file goes first. Its
++		 * offset stayed until the first one of this file was stored, about 2 kB
++		 * later. A power cut in between left the header of the new file with the
++		 * offset of the old one, and if that lay behind the end of the new file,
++		 * the lamp gave up on it without a word, every time. */
++		nv_resetModule(NV_MODULE_OTA);
++
+ 		/* OTA from offset 0*/
+ 		zcl_attr_fileOffset = 0;
+ 
+@@ -1450,8 +1702,20 @@
  		zcl_attr_downloadFileVer = pQueryNextImageRsp->fileVer;
  		g_otaCtx.downloadImageSize = pQueryNextImageRsp->imageSize;
  
@@ -725,3 +1142,211 @@
  
  		for(u16 i = 0; i < sectorNumUsed; i++){
  			flash_erase(baseAddr + i * FLASH_SECTOR_SIZE);
+@@ -1462,6 +1726,9 @@
+ #if FLASH_PROTECT_ENABLE
+ 			flash_lock();
+ #endif
++			/* MOES (build 45): or it would count as running, and stand in the way
++			 * of every other update until the next power cut. */
++			TL_SCHEDULE_TASK(ota_imageBlockRspTimeout, NULL);
+ 			return ZCL_STA_INSUFFICIENT_SPACE;
+ 		}
+ 
+@@ -1481,6 +1748,113 @@
+ 	return ZCL_STA_SUCCESS;
+ }
+ 
++/* Where a block goes in the page, or -1 when there is no use for it. */
++static s8 ota_blockPlace(bool latest, u32 offset, u8 len)
++{
++	u32 place, want;
++
++	if((offset < zcl_attr_fileOffset) || (offset >= otaPage.end) || (len == 0) || (len > OTA_IMAGE_MAX_DATA_SIZE)){
++		return -1;
++	}
++
++	want = otaPage.end - offset;
++	if(want > otaPage.block){
++		want = otaPage.block;
++	}
++	if((len < want) && latest && (offset == otaPage.reqStart) && (offset == zcl_attr_fileOffset)){
++		/* The first block of an answer is smaller than asked for: this hub sends
++		 * them in that size, so the page is laid out in it from here on. */
++		otaPage.block = want = len;
++		otaPage.start = offset;
++		if(otaPage.end > offset + OTA_PAGE_BLOCKS * (u32)len){
++			otaPage.end = offset + OTA_PAGE_BLOCKS * (u32)len;
++		}
++		otaPage.have = 0;
++	}
++
++	place = offset - otaPage.start;
++	if((len != want) || (place % otaPage.block)){
++		return -1;
++	}
++	place /= otaPage.block;
++	return ota_pageHas(place) ? -1 : place;
++}
++
++/* One block of the file. Puts it where it belongs and sees to it that the next
++ * one comes. Returns what ota_imageDataProcess() says of the file. */
++static u8 ota_blockTake(u8 seq, u32 offset, u8 len, u8 *pData)
++{
++	bool latest = (seq == otaPage.reqSeq);
++	bool done = latest && (offset + len >= otaPage.reqEnd);		//the hub has sent all that was asked for
++	u32 now = clock_time();
++	u32 ms = (u32)(now - otaPage.eventTick) / (16 * 1000);
++	s8 i = ota_blockPlace(latest, offset, len);
++	u8 status;
++
++	if(i < 0){
++		/* The hub is still at an older request, or this one came twice. Give it
++		 * time, but not for ever. */
++		if((u32)(now - otaPage.usefulTick) < OTA_USELESS_MAX_MS * 16 * 1000){
++			if(done){
++				ota_ask(OTA_PAGE_BLOCKS);
++			}else{
++				ota_waitStart();
++			}
++		}
++		return ZCL_STA_SUCCESS;
++	}
++
++	if(ms > OTA_WAIT_MAX_MS){
++		ms = OTA_WAIT_MAX_MS;
++	}
++	otaPage.spacingMs -= otaPage.spacingMs / 16;
++	if(otaPage.spacingMs < ms){
++		otaPage.spacingMs = ms;
++	}
++	otaPage.eventTick = otaPage.usefulTick = now;
++	otaPage.silenceMs = 0;
++	g_otaCtx.imageBlockRetry = 0;
++	if(latest){
++		otaPage.reqQueued = FALSE;
++		if(otaPage.reqPage){
++			otaPage.pagesWork = TRUE;
++			otaPage.pageTries = 0;
++		}
++	}
++
++	otaPage.have |= 1ul << i;
++	if(offset != zcl_attr_fileOffset){
++		memcpy(otaPage.data[i], pData, len);
++	}else{
++		/* The one we waited for, and all that waited for it. */
++		status = ota_imageDataProcess(len, pData);
++		while((status == ZCL_STA_SUCCESS) && (zcl_attr_imageUpgradeStatus == IMAGE_UPGRADE_STATUS_DOWNLOAD_IN_PROGRESS) &&
++			  (++i < OTA_PAGE_BLOCKS) && ota_pageHas(i)){
++			u32 left = otaPage.end - zcl_attr_fileOffset;
++			status = ota_imageDataProcess((left < otaPage.block) ? left : otaPage.block, otaPage.data[i]);
++		}
++		if((status != ZCL_STA_SUCCESS) || (zcl_attr_imageUpgradeStatus != IMAGE_UPGRADE_STATUS_DOWNLOAD_IN_PROGRESS)){
++			ev_unon_timer(&otaTimer);
++			return status;
++		}
++	}
++
++	if(zcl_attr_fileOffset >= otaPage.end){
++		ev_unon_timer(&otaTimer);
++		ota_sendImageBlockReq(NULL);
++	}else if(done){
++		ota_ask(OTA_PAGE_BLOCKS);
++	}else if((offset > zcl_attr_fileOffset) && !otaPage.reqQueued){
++		/* One was lost. The hub gets to this request after the page it is at. */
++		ota_ask(OTA_PAGE_BLOCKS);
++		otaPage.reqQueued = TRUE;
++	}else{
++		ota_waitStart();
++	}
++
++	return ZCL_STA_SUCCESS;
++}
++
+ static status_t ota_imageBlockRspHandler(zclIncomingAddrInfo_t *pAddrInfo, ota_imageBlockRsp_t *pImageBlockRsp)
+ {
+ 	u8 status = ZCL_STA_SUCCESS;
+@@ -1495,21 +1869,28 @@
+ 		if((pImageBlockRsp->rsp.success.imageType != g_otaCtx.pOtaPreamble->imageType)
+ 			|| (pImageBlockRsp->rsp.success.manuCode != g_otaCtx.pOtaPreamble->manufacturerCode)
+ 			|| (pImageBlockRsp->rsp.success.fileVer != zcl_attr_downloadFileVer)){
+-			status = ZCL_STA_INVALID_IMAGE;
++			/* MOES (build 45): one stray block of another file is no reason to give
++			 * up this one. */
++			return ZCL_STA_SUCCESS;
+ 		}else{
+-			if(pImageBlockRsp->rsp.success.fileOffset != zcl_attr_fileOffset){
+-				return ZCL_STA_SUCCESS;
++			u32 before = zcl_attr_fileOffset;
++
++			status = ota_blockTake(pAddrInfo->seqNum, pImageBlockRsp->rsp.success.fileOffset,
++								   pImageBlockRsp->rsp.success.dataSize, pImageBlockRsp->rsp.success.data);
++
++			/* MOES (build 45): the whole image, read back from flash, before the hub
++			 * hears that it arrived. A bad one is then a failed update there too, and
++			 * the next attempt starts from the beginning. */
++			if((status == ZCL_STA_SUCCESS) && (zcl_attr_imageUpgradeStatus == IMAGE_UPGRADE_STATUS_DOWNLOAD_COMPLETE) &&
++			   !ota_newImageValid((mcuBootAddr) ? 0 : FLASH_ADDR_OF_OTA_IMAGE)){
++				status = ZCL_STA_INVALID_IMAGE;
+ 			}
+ 
+-			//stop image block rsp wait timer
+-			ev_unon_timer(&otaTimer);
+-			//clear image block req retry count
+-			g_otaCtx.imageBlockRetry = 0;
+-
+-			status = ota_imageDataProcess(pImageBlockRsp->rsp.success.dataSize,
+-										  pImageBlockRsp->rsp.success.data);
+-
+ 			if(status == ZCL_STA_SUCCESS){
++				if(zcl_attr_fileOffset == before){
++					return ZCL_STA_SUCCESS;
++				}
++
+ 				//save download code info
+ 				TL_SCHEDULE_TASK(ota_saveUpdateInfo2NV, NULL);
+ 
+@@ -1523,8 +1904,6 @@
+ 
+ 					g_otaCtx.upgradeEndRetry = 0;
+ 					ota_upgradeWait(OTA_MAX_IMAGE_BLOCK_RSP_WAIT_TIME);
+-				}else{
+-					ota_sendImageBlockReq(NULL);
+ 				}
+ 			}else{
+ 				ota_upgradeComplete(status);
+--- a/tl_zigbee_sdk/platform/chip_8258/rf_drv.h
++++ b/tl_zigbee_sdk/platform/chip_8258/rf_drv.h
+@@ -367,6 +367,32 @@
+  */
+ static inline void rf_drv_cap(unsigned long addr)
+ {
++#if MOES_TS0505B
++	/* MOES (build 45): used as it always was, but no longer without a word.
++	 * Telink's tools store one byte and leave the rest of its 64 blank, and a real
++	 * trim does not lie at the end of the range; whatever looks otherwise is
++	 * reported (moes_health.h) and used all the same. Leaving it out would move the
++	 * radio of a lamp that works, and a lamp off its frequency is out of reach even
++	 * for an update. */
++	extern unsigned char g_moesCrystalTrim;
++	unsigned char slot[16];
++	unsigned char i, trim;
++
++	flash_read_page(addr, sizeof(slot), slot);
++	if(slot[0] == 0xff){
++		g_moesCrystalTrim = 0;
++		return;
++	}
++	trim = slot[0] & 0x3f;
++	g_moesCrystalTrim = ((slot[0] & 0x80) || (trim < 0x08) || (trim > 0x38)) ? 2 : 1;
++	for(i = 1; i < sizeof(slot); i++){
++		if(slot[i] != 0xff){
++			g_moesCrystalTrim = 2;
++		}
++	}
++	analog_write(0x8a, (analog_read(0x8a) & 0xc0) | trim);
++	return;
++#endif
+ 	unsigned char cap = 0xff;
+ 	flash_read_page(addr, 1, &cap);
+ 	if(cap != 0xff){

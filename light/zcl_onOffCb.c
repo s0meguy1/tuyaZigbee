@@ -54,38 +54,6 @@ static void tuyaLight_OnWithTimedOffTimerStop(void);
  */
 
 /*********************************************************************
- * @fn      tuyaLight_onOffInit
- *
- * @brief
- *
- * @param   None
- *
- * @return  None
- */
-void tuyaLight_onOffInit(void)
-{
-	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
-
-	tuyaLight_onoff(pOnOff->onOff);
-}
-
-/*********************************************************************
- * @fn      tuyaLight_updateOnOff
- *
- * @brief
- *
- * @param   None
- *
- * @return  None
- */
-void tuyaLight_updateOnOff(void)
-{
-	zcl_onOffAttr_t *pOnOff = zcl_onoffAttrGet();
-
-	hwLight_onOffUpdate(pOnOff->onOff);
-}
-
-/*********************************************************************
  * @fn      tuyaLight_onoff
  *
  * @brief
@@ -135,6 +103,9 @@ static void tuyaLight_onoffApply(u8 cmd, bool cancelTimedOff)
 		}
 	}
 
+	/* On and Off are answered at once, also in the middle of a blink. */
+	light_blink_cancel();
+
 	/* Build 36: under takeover policy 1 an OFF blacks a running effect out
 	 * and an ON brings it back, instead of stopping it. light_fresh() then
 	 * leaves the output with the engine. */
@@ -148,11 +119,26 @@ static void tuyaLight_onoffApply(u8 cmd, bool cancelTimedOff)
 #endif
 }
 
+/* On, Off and Toggle from outside: the network, a button, the end of an
+ * On-With-Timed-Off. */
 void tuyaLight_onoff(u8 cmd)
 {
-	/* This public entry point is used by ordinary On/Off/Toggle dispatch and
-	 * boot restoration. Only the literal plain On command cancels timed-off
-	 * state; On-With-Timed-Off uses the private apply helper below. */
+#ifdef ZCL_LEVEL_CTRL
+	/* The level code settles a fade that is under way, and knows what a Toggle
+	 * means in the middle of one. */
+	if(tuyaLight_levelOnOffCmd(&cmd)){
+		return;
+	}
+#endif
+	/* Only the literal plain On command cancels timed-off state;
+	 * On-With-Timed-Off uses the private apply helper below. */
+	tuyaLight_onoffApply(cmd, TRUE);
+}
+
+/* The level code switching the lamp as part of a level command. It must not come
+ * back to itself through tuyaLight_levelOnOffCmd(). */
+void tuyaLight_onoffByLevel(u8 cmd)
+{
 	tuyaLight_onoffApply(cmd, TRUE);
 }
 
@@ -229,6 +215,11 @@ static void tuyaLight_onoff_onWithTimedOffProcess(zcl_onoff_onWithTimeOffCmd_t *
 	if(pOnOff->offWaitTime && (pOnOff->onOff == ZCL_ONOFF_STATUS_OFF)){
 		pOnOff->offWaitTime = min2(pOnOff->offWaitTime, cmd->offWaitTime);
 	}else{
+#ifdef ZCL_LEVEL_CTRL
+		/* Before the times are set: an On cancels the ones it finds. */
+		u8 on = ZCL_CMD_ONOFF_ON;
+		(void)tuyaLight_levelOnOffCmd(&on);
+#endif
 		pOnOff->onTime = max2(pOnOff->onTime, cmd->onTime);
 		pOnOff->offWaitTime = cmd->offWaitTime;
 		/* Do not route through the public plain-On entry: that would erase the
@@ -247,7 +238,9 @@ static void tuyaLight_onoff_onWithTimedOffProcess(zcl_onoff_onWithTimeOffCmd_t *
 /*********************************************************************
  * @fn      tuyaLight_onoff_offWithEffectProcess
  *
- * @brief
+ * @brief   Off, the way some remotes send it. The standard's effects differ in
+ *          how they fade; here all of them are its default fade of 0.8 s,
+ *          except the variant that asks for none.
  *
  * @param   cmd
  *
@@ -255,23 +248,13 @@ static void tuyaLight_onoff_onWithTimedOffProcess(zcl_onoff_onWithTimeOffCmd_t *
  */
 static void tuyaLight_onoff_offWithEffectProcess(zcl_onoff_offWithEffectCmd_t *cmd)
 {
-	//TODO: FIXED ME
-
+#ifdef ZCL_LEVEL_CTRL
+	if(!((cmd->effectId == 0) && (cmd->effectVariant == 1))){
+		tuyaLight_levelFadeOff(8);
+		return;
+	}
+#endif
 	tuyaLight_onoff(ZCL_CMD_ONOFF_OFF);
-}
-
-/*********************************************************************
- * @fn      tuyaLight_onoff_onWithRecallGlobalSceneProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
- */
-static void tuyaLight_onoff_onWithRecallGlobalSceneProcess(void)
-{
-
 }
 
 /*********************************************************************
@@ -297,17 +280,15 @@ status_t tuyaLight_onOffCb(zclIncomingAddrInfo_t *pAddrInfo, u8 cmdId, void *cmd
 				tuyaLight_onoff(cmdId);
 				break;
 			case ZCL_CMD_OFF_WITH_EFFECT:
-				if(pOnOff->globalSceneControl == TRUE){
-					/* TODO: store its settings in its global scene */
-
-					pOnOff->globalSceneControl = FALSE;
-				}
+				/* The "global scene" of the standard is what the lamp looked
+				 * like before. It keeps its colour and brightness while it is
+				 * off anyway, so the recall below is a plain On. */
+				pOnOff->globalSceneControl = FALSE;
 				tuyaLight_onoff_offWithEffectProcess((zcl_onoff_offWithEffectCmd_t *)cmdPayload);
 				break;
 			case ZCL_CMD_ON_WITH_RECALL_GLOBAL_SCENE:
 				if(pOnOff->globalSceneControl == FALSE){
-					tuyaLight_onoff_onWithRecallGlobalSceneProcess();
-					pOnOff->globalSceneControl = TRUE;
+					tuyaLight_onoff(ZCL_CMD_ONOFF_ON);
 				}
 				break;
 			case ZCL_CMD_ON_WITH_TIMED_OFF:

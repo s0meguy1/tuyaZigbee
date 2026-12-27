@@ -32,266 +32,278 @@
 #include "zcl_include.h"
 #include "tuyaLight.h"
 #include "tuyaLightCtrl.h"
+#include "light_effects.h"
+#include "moes_color.h"
 
 #ifdef ZCL_LIGHT_COLOR_CONTROL
+
+#if !(COLOR_RGB_SUPPORT && COLOR_CCT_SUPPORT)
+#error "this lamp has coloured and white LEDs: both colour modes must be on"
+#endif
+
+/**********************************************************************
+ * Colour control, build 45.
+ *
+ * The lamp makes its colour with the coloured LEDs (hue and saturation) or with
+ * the white ones (colour temperature); ColorMode says which. An x/y command is
+ * turned into hue and saturation, so there are only these two ways to draw.
+ *
+ * Within one way a fade turns the hue or slides the saturation or temperature,
+ * as the standard describes. From one way to the other, and to any x/y point,
+ * there is no path to turn or slide along: the values change at once and the
+ * LEDs crossfade from what they showed. Until build 44 such a change ignored
+ * its transition time, or began with a jump to the colour the lamp had last
+ * worn in the other mode.
+ *
+ * Where a fade is follows from its two ends and the ticks left, never from
+ * adding up steps: that lost up to one step's rounding a tick, so a slow drift
+ * of the whites (3 mireds in 10 s) stopped a third short.
+ *********************************************************************/
 
 /**********************************************************************
  * LOCAL CONSTANTS
  */
-/* Build 38. See MOES_RAMP_TICK_MS in tuyaLightCtrl.h. A colour-temperature
- * fade was exactly as steppy as a level fade, and Home Assistant scene
- * transitions move level and colour together, so fixing only the level path
- * would have left half the artefact on screen. */
+/* Build 38. See MOES_RAMP_TICK_MS in tuyaLightCtrl.h. */
 #define ZCL_COLOR_CHANGE_INTERVAL		MOES_RAMP_TICK_MS
 
-
+#define COLOR_TICKS_PER_SECOND			(10 * MOES_RAMP_STEPS_PER_DS)
+#define COLOR_TURN						((s32)MOES_COLOR_TURN256)
+#define COLOR_FULL						((s32)MOES_COLOR_FULL256)
 
 /**********************************************************************
  * TYPEDEFS
  */
-/* MOES: every '#elif COLOR_CCT_SUPPORT' in this file used to make the two
- * colour modes mutually exclusive. This board (RGBCW) sets both
- * COLOR_RGB_SUPPORT and COLOR_CCT_SUPPORT, so the CCT half - the transition
- * state, the three moveToColorTemperature/moveColorTemperature/
- * stepColorTemperature handlers, and their entries in the command dispatch -
- * simply was not compiled. The light advertised HA_DEV_EXTENDED_COLOR_LIGHT,
- * published colorCapabilities with the colour-temperature bit and exposed
- * colorTemperatureMireds, and then answered every colour-temperature command
- * with UNSUP_CLUSTER_COMMAND. On deployed CCT downlights that is the whole point of
- * the fixture.
- *
- * Splitting each '#elif' into '#endif' + '#if' compiles both halves; single-
- * mode variants (TS0501B, the EVK boards) are bit-for-bit unaffected. */
 typedef struct{
-#if COLOR_RGB_SUPPORT
-	s32 stepHue256;
-	u16	currentHue256;
-	u16	hueRemainingTime;
+	s32 from;		/* both ends in 8.8. A hue may run past the end of the circle: */
+	s32 to;			/* that says which way round it goes */
+	u16 total;
+	u16 left;		/* ticks; 0 = at rest */
+	u8	byRate;		/* a Move or a colour loop: nobody named the place it ends */
+}colorRamp_t;
 
-	s32 stepSaturation256;
-	u16 currentSaturation256;
-	u16 saturationRemainingTime;
-#endif
-#if COLOR_CCT_SUPPORT
-	s32 stepColorTemp256;
-	u32	currentColorTemp256;
-	u16	colorTempRemainingTime;
-	u16	colorTempMinMireds;
-	u16	colorTempMaxMireds;
-#endif
+typedef struct{
+	colorRamp_t hue;
+	colorRamp_t sat;
+	colorRamp_t ct;
+	u16 hue256;		/* on the LEDs now, finer than the attributes */
+	u16 sat256;
+	u16 mixTotal;	/* the crossfade, in ticks */
+	u16 mixLeft;
 }zcl_colorInfo_t;
 
 /**********************************************************************
  * LOCAL VARIABLES
  */
-static zcl_colorInfo_t colorInfo = {
-#if COLOR_RGB_SUPPORT
-	.stepHue256 				= 0,
-	.currentHue256				= 0,
-	.hueRemainingTime			= 0,
+static zcl_colorInfo_t colorInfo;
 
-	.stepSaturation256			= 0,
-	.currentSaturation256		= 0,
-	.saturationRemainingTime	= 0,
-#endif
-#if COLOR_CCT_SUPPORT
-	.stepColorTemp256			= 0,
-	.currentColorTemp256		= 0,
-	.colorTempRemainingTime		= 0,
-	.colorTempMinMireds			= 0,
-	.colorTempMaxMireds			= 0,
-#endif
-};
+/* What the lamp wore before a colour loop. */
+static struct{
+	u16 hue256;
+	u16 sat256;
+	u8	mode;
+}colorLoopBack;
 
 static ev_timer_event_t *colorTimerEvt = NULL;
-#if COLOR_RGB_SUPPORT
-static ev_timer_event_t *colorLoopTimerEvt = NULL;
-#endif
-
 
 /**********************************************************************
  * FUNCTIONS
  */
-void tuyaLight_updateColorMode(u8 colorMode);
-
 
 /*********************************************************************
  * @fn      tuyaLight_colorSteps
  *
- * @brief   ZCL transition time (deciseconds) -> ramp ticks.
- *
- *          Unlike the level cluster's RemainingTime, none of the counters in
- *          colorInfo are ZCL attributes - they are private to this file - so
- *          they simply become tick counters and nothing else has to change.
+ * @brief   ZCL transition time (deciseconds) -> fade ticks.
  */
 static u16 tuyaLight_colorSteps(u16 transitionTimeDs)
 {
 	u32 steps;
 
-	/* 0 has always meant "immediately" here, and that has always been one
-	 * tick; keep it one tick rather than a decisecond's worth.
-	 *
-	 * 0xFFFF is the ZCL "not specified" sentinel and the level cluster already
-	 * coerces it the same way. It used to fall through to the counter, where
-	 * light_applyUpdate() reads 0xFFFF as "never expires" - an endless
-	 * transition holding a permanently scheduled timer with a step of zero.
-	 * That was tolerable at 10 Hz and is not at 50 Hz. */
+	/* 0 and 0xFFFF ("not specified") mean at once, which is one tick. */
 	if((transitionTimeDs == 0) || (transitionTimeDs == 0xFFFF)){
 		return 1;
 	}
 
-	steps = (u32)transitionTimeDs * MOES_RAMP_STEPS_PER_DS;
+#ifdef ZCL_LEVEL_CTRL
+	/* Nobody can see the old colour. Without this a lamp comes on in the colour
+	 * it wore last night and changes while it brightens. */
+	if(tuyaLight_levelDark()){
+		return 1;
+	}
+#endif
 
-	/* Stay below 0xFFFF, which would mean "never expires" to the counter. */
-	if(steps > 0xFFFEu){
-		steps = 0xFFFEu;
+	steps = (u32)transitionTimeDs * MOES_RAMP_STEPS_PER_DS;
+	return (u16)((steps > 0xFFFFu) ? 0xFFFFu : steps);
+}
+
+/*********************************************************************
+ * @fn      tuyaLight_colorFine
+ *
+ * @brief   The fine value if it still is this attribute's, else the attribute:
+ *          whoever writes the attribute directly is right.
+ */
+static u16 tuyaLight_colorFine(u16 fine, u8 attr)
+{
+	return (moes_colorByte(fine) == attr) ? fine : (u16)(((u16)attr) << 8);
+}
+
+static void tuyaLight_colorSetHue(s32 hue256)
+{
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+
+	hue256 %= COLOR_TURN;
+	if(hue256 < 0){
+		hue256 += COLOR_TURN;
+	}
+	colorInfo.hue256 = (u16)hue256;
+	pColor->currentHue = moes_colorByte(colorInfo.hue256);
+}
+
+static void tuyaLight_colorSetSat(s32 sat256)
+{
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+
+	colorInfo.sat256 = (u16)sat256;
+	pColor->currentSaturation = moes_colorByte(colorInfo.sat256);
+}
+
+static void tuyaLight_colorSetCt(s32 mireds256)
+{
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+
+	pColor->colorTemperatureMireds = (u16)((mireds256 + 128) >> 8);
+}
+
+/*********************************************************************
+ * @fn      tuyaLight_rampAt
+ *
+ * @brief   Where a ramp is now. Exactly `to` when no ticks are left.
+ */
+static s32 tuyaLight_rampAt(const colorRamp_t *ramp)
+{
+	s32 span = ramp->to - ramp->from;
+	u32 size = (u32)((span < 0) ? -span : span);
+	u32 done = (u32)(ramp->total - ramp->left);
+	u32 at;
+
+	if(!ramp->total){
+		return ramp->to;
 	}
 
-	return (u16)steps;
+	/* In two parts, so that no product leaves 32 bits: a slow slide over the
+	 * whole range of whites would. */
+	at = (size / ramp->total) * done + ((size % ramp->total) * done) / ramp->total;
+	return (span < 0) ? (ramp->from - (s32)at) : (ramp->from + (s32)at);
+}
+
+static void tuyaLight_rampSet(colorRamp_t *ramp, s32 from, s32 to, u32 ticks, bool byRate)
+{
+	if(ticks > 0xFFFFu){ ticks = 0xFFFFu; }
+	if(ticks == 0){ ticks = 1; }
+
+	ramp->from = from;
+	ramp->to = to;
+	ramp->total = (u16)ticks;
+	ramp->left = (u16)ticks;
+	ramp->byRate = byRate;
+}
+
+/* Ticks for a Move over `span` (8.8) at `rate` whole units a second, not 0. */
+static u32 tuyaLight_rampTicks(s32 span, u32 rate)
+{
+	return ((u32)((span < 0) ? -span : span) * COLOR_TICKS_PER_SECOND) / (rate << 8);
+}
+
+/* Where a ramp is heading, for a step that counts from there: two quick taps
+ * are two steps. */
+static s32 tuyaLight_rampGoal(const colorRamp_t *ramp, s32 now)
+{
+	return (ramp->left && !ramp->byRate) ? ramp->to : now;
+}
+
+static bool tuyaLight_colorBusy(void)
+{
+	return colorInfo.hue.left || colorInfo.sat.left || colorInfo.ct.left || colorInfo.mixLeft;
 }
 
 /*********************************************************************
  * @fn      tuyaLight_colorInit
  *
- * @brief
+ * @brief   Bring the fine values in line with the attributes, unless a fade is
+ *          using them. For boot and the end of a show.
  *
- * @param   None
- *
- * @return  None
+ *          colorCapabilities stays as tuyaLightEpCfg.c has it. The single-mode
+ *          code that was here overwrote it at every boot, and the lamp then
+ *          interviewed without colour temperature.
  */
 void tuyaLight_colorInit(void)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
 
-#if (COLOR_RGB_SUPPORT && COLOR_CCT_SUPPORT)
-	/* MOES: an extended colour light initialises *both* halves and leaves
-	 * colorCapabilities alone.
-	 *
-	 * The single-mode branch below overwrites colorCapabilities with
-	 * HUE_SATURATION only. On this board that discarded the colour-temperature
-	 * bit that tuyaLightEpCfg.c publishes, on every boot, before zigbee2mqtt
-	 * ever reads the attribute - so the light interviewed as hue/sat-capable
-	 * only and lost its colour-temperature control. It also forced colorMode
-	 * to hue/sat, so a downlight came back from a power cut in RGB mode
-	 * ignoring the colour temperature it had restored from NV.
-	 *
-	 * colorMode itself is not persisted (zcl_colorCtrlAttr_save() stores
-	 * hue/saturation and colorTemperatureMireds, not the mode), so at boot it
-	 * holds the attribute-table default - colour temperature, which is the
-	 * right default for these fixtures. */
-	colorInfo.currentHue256 = (u16)(pColor->currentHue) << 8;
-	colorInfo.currentSaturation256 = (u16)(pColor->currentSaturation) << 8;
-	colorInfo.hueRemainingTime = 0;
-	colorInfo.saturationRemainingTime = 0;
-
-	colorInfo.currentColorTemp256 = (u32)(pColor->colorTemperatureMireds) << 8;
-	colorInfo.colorTempRemainingTime = 0;
-	colorInfo.colorTempMinMireds = pColor->colorTempPhysicalMinMireds;
-	colorInfo.colorTempMaxMireds = pColor->colorTempPhysicalMaxMireds;
-
-	if(pColor->colorMode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS){
-		pColor->enhancedColorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-
-		light_applyUpdate_16(&pColor->colorTemperatureMireds, &colorInfo.currentColorTemp256, &colorInfo.stepColorTemp256, &colorInfo.colorTempRemainingTime,
-								colorInfo.colorTempMinMireds, colorInfo.colorTempMaxMireds, FALSE);
-	}else{
-		pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-
-		light_applyUpdate(&pColor->currentHue, &colorInfo.currentHue256, &colorInfo.stepHue256, &colorInfo.hueRemainingTime,
-							ZCL_COLOR_ATTR_HUE_MIN, ZCL_COLOR_ATTR_HUE_MAX, TRUE);
-
-		light_applyUpdate(&pColor->currentSaturation, &colorInfo.currentSaturation256, &colorInfo.stepSaturation256, &colorInfo.saturationRemainingTime,
-							ZCL_COLOR_ATTR_SATURATION_MIN, ZCL_COLOR_ATTR_SATURATION_MAX, FALSE);
-	}
-#elif COLOR_RGB_SUPPORT
-	pColor->colorCapabilities = ZCL_COLOR_CAPABILITIES_BIT_HUE_SATURATION;
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-
-	colorInfo.currentHue256 = (u16)(pColor->currentHue) << 8;
-	colorInfo.currentSaturation256 = (u16)(pColor->currentSaturation) << 8;
-
-	colorInfo.hueRemainingTime = 0;
-	colorInfo.saturationRemainingTime = 0;
-
-	light_applyUpdate(&pColor->currentHue, &colorInfo.currentHue256, &colorInfo.stepHue256, &colorInfo.hueRemainingTime,
-						ZCL_COLOR_ATTR_HUE_MIN, ZCL_COLOR_ATTR_HUE_MAX, TRUE);
-
-	light_applyUpdate(&pColor->currentSaturation, &colorInfo.currentSaturation256, &colorInfo.stepSaturation256, &colorInfo.saturationRemainingTime,
-						ZCL_COLOR_ATTR_SATURATION_MIN, ZCL_COLOR_ATTR_SATURATION_MAX, FALSE);
-#elif COLOR_CCT_SUPPORT
-	pColor->colorCapabilities = ZCL_COLOR_CAPABILITIES_BIT_COLOR_TEMPERATURE;
-	pColor->colorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-
-	colorInfo.currentColorTemp256 = (u32)(pColor->colorTemperatureMireds) << 8;
-	colorInfo.colorTempRemainingTime = 0;
-
-	light_applyUpdate_16(&pColor->colorTemperatureMireds, &colorInfo.currentColorTemp256, &colorInfo.stepColorTemp256, &colorInfo.colorTempRemainingTime,
-							pColor->colorTempPhysicalMinMireds, pColor->colorTempPhysicalMaxMireds, FALSE);
-#endif
-}
-
-/*********************************************************************
- * @fn      tuyaLight_updateColorMode
- *
- * @brief
- *
- * @param   ZCL_COLOR_MODE_CURRENT_HUE_SATURATION
- * 			ZCL_COLOR_MODE_CURRENT_X_Y
- * 			ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS
- * 			ZCL_ENHANCED_COLOR_MODE_CURRENT_HUE_SATURATION
- *
- * @return  None
- */
-void tuyaLight_updateColorMode(u8 colorMode)
-{
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
-
-	if(colorMode != pColor->colorMode){
-		if(colorMode == ZCL_COLOR_MODE_CURRENT_X_Y){
-
-		}else if(colorMode == ZCL_COLOR_MODE_CURRENT_HUE_SATURATION){
-
-		}else if(colorMode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS){
-
-		}
+	if(!tuyaLight_colorBusy()){
+		colorInfo.hue256 = tuyaLight_colorFine(colorInfo.hue256, pColor->currentHue);
+		colorInfo.sat256 = tuyaLight_colorFine(colorInfo.sat256, pColor->currentSaturation);
 	}
 }
 
 /*********************************************************************
  * @fn      tuyaLight_updateColor
  *
- * @brief
- *
- * @param   None
- *
- * @return  None
+ * @brief   Draw the lamp's own colour at its own brightness.
  */
 void tuyaLight_updateColor(void)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
 	zcl_levelAttr_t *pLevel = zcl_levelAttrGet();
 
-#if (COLOR_RGB_SUPPORT && COLOR_CCT_SUPPORT)
-	/* MOES: the ZCL colourMode attribute decides which half of the output
-	 * stage drives the light - exactly the routing hwLight_levelUpdate()
-	 * already does. Without it the CW/WW channels were unreachable from the
-	 * normal control path: every light_fresh() went through HSV2RGB whatever
-	 * the mode said, so a moveToColorTemperature moved an attribute and
-	 * nothing else. (hwLight_colorUpdate_colorTemperature() writes 0 to R/G/B
-	 * and hwLight_colorUpdate_HSV2RGB() writes 0 to CW/WW, so switching modes
-	 * turns the other pair off cleanly.) */
+	light_mixShare(colorInfo.mixLeft, colorInfo.mixTotal);
+
+	/* Each of the two switches the other kind of LED off. */
 	if(pColor->colorMode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS){
 		hwLight_colorUpdate_colorTemperature(pColor->colorTemperatureMireds, pLevel->curLevel);
 	}else{
-		hwLight_colorUpdate_HSV2RGB(pColor->currentHue, pColor->currentSaturation, pLevel->curLevel);
+		hwLight_colorUpdate_hueSat256(tuyaLight_colorFine(colorInfo.hue256, pColor->currentHue),
+									  tuyaLight_colorFine(colorInfo.sat256, pColor->currentSaturation),
+									  pLevel->curLevel);
 	}
-#elif COLOR_RGB_SUPPORT
-	hwLight_colorUpdate_HSV2RGB(pColor->currentHue, pColor->currentSaturation, pLevel->curLevel);
-#elif COLOR_CCT_SUPPORT
-	hwLight_colorUpdate_colorTemperature(pColor->colorTemperatureMireds, pLevel->curLevel);
-#endif
+}
+
+/*********************************************************************
+ * @fn      tuyaLight_colorTick
+ *
+ * @brief   Move everything that is fading on by one tick, and draw once.
+ */
+static void tuyaLight_colorTick(void)
+{
+	/* A hue that turns until somebody stops it is nothing to store, and must not
+	 * put off storing the rest: the lamp stores a second after the last change. */
+	bool turns = colorInfo.hue.left && colorInfo.hue.byRate &&
+				 !colorInfo.sat.left && !colorInfo.ct.left && !colorInfo.mixLeft;
+	bool changed = gLightCtx.lightAttrsChanged;
+
+	if(colorInfo.hue.left){
+		colorInfo.hue.left--;
+		tuyaLight_colorSetHue(tuyaLight_rampAt(&colorInfo.hue));
+		if(!colorInfo.hue.left && colorInfo.hue.byRate){
+			/* Once round, which is where it began. */
+			colorInfo.hue.left = colorInfo.hue.total;
+		}
+	}
+	if(colorInfo.sat.left){
+		colorInfo.sat.left--;
+		tuyaLight_colorSetSat(tuyaLight_rampAt(&colorInfo.sat));
+	}
+	if(colorInfo.ct.left){
+		colorInfo.ct.left--;
+		tuyaLight_colorSetCt(tuyaLight_rampAt(&colorInfo.ct));
+	}
+	if(colorInfo.mixLeft){
+		colorInfo.mixLeft--;
+	}
+
+	light_fresh();
+	if(turns){
+		gLightCtx.lightAttrsChanged = changed;
+	}
 }
 
 /*********************************************************************
@@ -305,58 +317,20 @@ void tuyaLight_updateColor(void)
  */
 static s32 tuyaLight_colorTimerEvtCb(void *arg)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
-
-#if COLOR_RGB_SUPPORT
-	if( (pColor->enhancedColorMode == ZCL_COLOR_MODE_CURRENT_HUE_SATURATION) ||
-		(pColor->enhancedColorMode == ZCL_ENHANCED_COLOR_MODE_CURRENT_HUE_SATURATION) ){
-		if(colorInfo.saturationRemainingTime){
-			light_applyUpdate(&pColor->currentSaturation, &colorInfo.currentSaturation256, &colorInfo.stepSaturation256, &colorInfo.saturationRemainingTime,
-									ZCL_COLOR_ATTR_SATURATION_MIN, ZCL_COLOR_ATTR_SATURATION_MAX, FALSE);
-		}
-
-		if(colorInfo.hueRemainingTime){
-			light_applyUpdate(&pColor->currentHue, &colorInfo.currentHue256, &colorInfo.stepHue256, &colorInfo.hueRemainingTime,
-									ZCL_COLOR_ATTR_HUE_MIN, ZCL_COLOR_ATTR_HUE_MAX, TRUE);
-		}
+	if(tuyaLight_colorBusy()){
+		tuyaLight_colorTick();
 	}
-#endif
-#if COLOR_CCT_SUPPORT
-	if(pColor->enhancedColorMode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS){
-		if(colorInfo.colorTempRemainingTime){
-			light_applyUpdate_16(&pColor->colorTemperatureMireds, &colorInfo.currentColorTemp256, &colorInfo.stepColorTemp256, &colorInfo.colorTempRemainingTime,
-									colorInfo.colorTempMinMireds, colorInfo.colorTempMaxMireds, FALSE);
-		}
-	}
-#endif
 
-	/* Keep the timer alive while *any* compiled transition is still running.
-	 * With both modes present this has to be an OR across both halves - a
-	 * '#elif' here would have cancelled a colour-temperature fade the moment
-	 * hue and saturation happened to be idle, i.e. always. */
-	if(0
-#if COLOR_RGB_SUPPORT
-	   || colorInfo.saturationRemainingTime || colorInfo.hueRemainingTime
-#endif
-#if COLOR_CCT_SUPPORT
-	   || colorInfo.colorTempRemainingTime
-#endif
-	  ){
+	if(tuyaLight_colorBusy()){
 		return 0;
-	}else{
-		colorTimerEvt = NULL;
-		return -1;
 	}
+
+	colorTimerEvt = NULL;
+	return -1;
 }
 
 /*********************************************************************
  * @fn      tuyaLight_colorTimerStop
- *
- * @brief
- *
- * @param   None
- *
- * @return  None
  */
 static void tuyaLight_colorTimerStop(void)
 {
@@ -366,512 +340,379 @@ static void tuyaLight_colorTimerStop(void)
 }
 
 /*********************************************************************
- * @fn      tuyaLight_colorTransitionCancel
+ * @fn      tuyaLight_colorSettle
  *
- * @brief   See tuyaLightCtrl.h. Drops the pending steps only; hue, saturation
- *          and colour temperature are left where the transition had reached.
+ * @brief   Every fade is where it was going. A Move stays where it got to.
  */
-void tuyaLight_colorTransitionCancel(void)
+static void tuyaLight_colorSettle(void)
 {
-	tuyaLight_colorTimerStop();
-
-	colorInfo.stepHue256             = 0;
-	colorInfo.stepSaturation256      = 0;
-	colorInfo.stepColorTemp256       = 0;
-	colorInfo.hueRemainingTime       = 0;
-	colorInfo.saturationRemainingTime = 0;
-	colorInfo.colorTempRemainingTime = 0;
+	if(colorInfo.hue.left && !colorInfo.hue.byRate){
+		tuyaLight_colorSetHue(colorInfo.hue.to);
+	}
+	if(colorInfo.sat.left && !colorInfo.sat.byRate){
+		tuyaLight_colorSetSat(colorInfo.sat.to);
+	}
+	if(colorInfo.ct.left && !colorInfo.ct.byRate){
+		tuyaLight_colorSetCt(colorInfo.ct.to);
+	}
+	colorInfo.hue.left = 0;
+	colorInfo.sat.left = 0;
+	colorInfo.ct.left = 0;
+	colorInfo.mixLeft = 0;
 }
 
-#if COLOR_RGB_SUPPORT
 /*********************************************************************
- * @fn      tuyaLight_colorLoopTimerEvtCb
+ * @fn      tuyaLight_colorBegin
  *
- * @brief
+ * @brief   The colour is about to change, and will be made the way `mode` says.
  *
- * @param   arg
+ * @param   jumps   there is no way to turn or slide to the new colour
  *
- * @return  0: timer continue on; -1: timer will be canceled
+ * @return  the ticks its hue, saturation or temperature may take. 1 when a
+ *          crossfade does the fading, or when the change is immediate.
  */
-static s32 tuyaLight_colorLoopTimerEvtCb(void *arg)
+static u16 tuyaLight_colorBegin(u8 mode, u16 transitionTimeDs, bool jumps)
+{
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	bool white = (mode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS);
+	u16 steps = tuyaLight_colorSteps(transitionTimeDs);
+
+	if(white != (pColor->colorMode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS)){
+		jumps = TRUE;
+	}
+	/* A show that lets go of the LEDs: fade away from its last picture. */
+	if(lightFx_active() && !lightFx_holdsOutput()){
+		jumps = TRUE;
+	}
+
+	/* Whatever was moving is no longer wanted. */
+	if(white){
+		colorInfo.hue.left = 0;
+		colorInfo.sat.left = 0;
+	}else{
+		colorInfo.ct.left = 0;
+		tuyaLight_colorSetHue(tuyaLight_colorFine(colorInfo.hue256, pColor->currentHue));
+		tuyaLight_colorSetSat(tuyaLight_colorFine(colorInfo.sat256, pColor->currentSaturation));
+	}
+	if(pColor->colorLoopActive){
+		pColor->colorLoopActive = FALSE;
+		colorInfo.hue.left = 0;
+	}
+
+	pColor->colorMode = mode;
+	pColor->enhancedColorMode = mode;
+
+	if(steps == 1){
+		colorInfo.mixLeft = 0;
+	}else if(jumps){
+		light_mixStart();
+		colorInfo.mixTotal = steps;
+		colorInfo.mixLeft = steps;
+		steps = 1;
+	}
+	return steps;
+}
+
+/*********************************************************************
+ * @fn      tuyaLight_colorLoopEnd
+ *
+ * @brief   A loop only passes: the lamp has the colour again that it had before.
+ */
+static void tuyaLight_colorLoopEnd(u16 transitionTimeDs)
+{
+	(void)tuyaLight_colorBegin(colorLoopBack.mode, transitionTimeDs, TRUE);
+	tuyaLight_colorSetHue(colorLoopBack.hue256);
+	tuyaLight_colorSetSat(colorLoopBack.sat256);
+}
+
+/*********************************************************************
+ * @fn      tuyaLight_colorTransitionCancel
+ *
+ * @brief   See tuyaLightCtrl.h.
+ */
+void tuyaLight_colorTransitionCancel(void)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
 
 	if(pColor->colorLoopActive){
-
-	}else{
-		colorLoopTimerEvt = NULL;
-		return -1;
+		tuyaLight_colorLoopEnd(0);
+		gLightCtx.lightAttrsChanged = TRUE;
 	}
-
-	return 0;
+	if(tuyaLight_colorBusy()){
+		tuyaLight_colorSettle();
+		gLightCtx.lightAttrsChanged = TRUE;
+	}
+	tuyaLight_colorTimerStop();
 }
 
 /*********************************************************************
- * @fn      tuyaLight_colorLoopTimerStop
+ * @fn      tuyaLight_colorGo
  *
- * @brief
- *
- * @param   None
- *
- * @return  None
+ * @brief   Everything is set: the first tick happens here, so a change that
+ *          takes no time is done when this returns.
  */
-static void tuyaLight_colorLoopTimerStop(void)
+static void tuyaLight_colorGo(void)
 {
-	if(colorLoopTimerEvt){
-		TL_ZB_TIMER_CANCEL(&colorLoopTimerEvt);
+	tuyaLight_colorTick();
+
+	if(!tuyaLight_colorBusy()){
+		tuyaLight_colorTimerStop();
+	}else if(!colorTimerEvt){
+		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
+		if(!colorTimerEvt){
+			/* No timer is free: be there now rather than never. */
+			tuyaLight_colorSettle();
+			light_fresh();
+		}
 	}
 }
 
-
 /*********************************************************************
- * @fn      tuyaLight_moveToHueProcess
+ * @fn      tuyaLight_hueTo
  *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
+ * @brief   Turn the hue to a place on the circle.
  */
-static void tuyaLight_moveToHueProcess(zcl_colorCtrlMoveToHueCmd_t *cmd)
+static void tuyaLight_hueTo(u16 hue256, u8 direction, u16 steps)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	s32 way = (s32)hue256 - (s32)colorInfo.hue256;
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION);
-
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	colorInfo.currentHue256 = (u16)(pColor->currentHue) << 8;
-
-	s16 hueDiff = (s16)cmd->hue - pColor->currentHue;
-
-	switch(cmd->direction){
+	switch(direction){
 		case COLOR_CTRL_DIRECTION_SHORTEST_DISTANCE:
-			if(hueDiff > (ZCL_COLOR_ATTR_HUE_MAX / 2)){
-				hueDiff -= (ZCL_COLOR_ATTR_HUE_MAX + 1);
-			}else if(hueDiff < -ZCL_COLOR_ATTR_HUE_MAX / 2){
-				hueDiff += (ZCL_COLOR_ATTR_HUE_MAX + 1);
+			if(way > COLOR_TURN / 2){
+				way -= COLOR_TURN;
+			}else if(way < -COLOR_TURN / 2){
+				way += COLOR_TURN;
 			}
 			break;
 		case COLOR_CTRL_DIRECTION_LONGEST_DISTANCE:
-			if((hueDiff > 0) && (hueDiff < (ZCL_COLOR_ATTR_HUE_MAX / 2))){
-				hueDiff -= (ZCL_COLOR_ATTR_HUE_MAX + 1);
-			}else if((hueDiff < 0) && (hueDiff > -ZCL_COLOR_ATTR_HUE_MAX / 2)){
-				hueDiff += (ZCL_COLOR_ATTR_HUE_MAX + 1);
+			if((way > 0) && (way < COLOR_TURN / 2)){
+				way -= COLOR_TURN;
+			}else if((way < 0) && (way > -COLOR_TURN / 2)){
+				way += COLOR_TURN;
 			}
 			break;
 		case COLOR_CTRL_DIRECTION_UP:
-			if(hueDiff < 0){
-				hueDiff += ZCL_COLOR_ATTR_HUE_MAX;
+			if(way < 0){
+				way += COLOR_TURN;
 			}
 			break;
 		case COLOR_CTRL_DIRECTION_DOWN:
-			if(hueDiff > 0){
-				hueDiff -= ZCL_COLOR_ATTR_HUE_MAX;
+			if(way > 0){
+				way -= COLOR_TURN;
 			}
 			break;
 		default:
 			break;
 	}
 
-	colorInfo.hueRemainingTime = tuyaLight_colorSteps(cmd->transitionTime);
-	colorInfo.stepHue256 = ((s32)hueDiff) << 8;
-	colorInfo.stepHue256 /= (s32)colorInfo.hueRemainingTime;
+	tuyaLight_rampSet(&colorInfo.hue, colorInfo.hue256, (s32)colorInfo.hue256 + way, steps, FALSE);
+}
 
-	light_applyUpdate(&pColor->currentHue, &colorInfo.currentHue256, &colorInfo.stepHue256, &colorInfo.hueRemainingTime,
-							ZCL_COLOR_ATTR_HUE_MIN, ZCL_COLOR_ATTR_HUE_MAX, TRUE);
+static void tuyaLight_satTo(u8 saturation, u16 steps)
+{
+	s32 to = ((s32)saturation) << 8;
 
-	if(colorInfo.hueRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	tuyaLight_rampSet(&colorInfo.sat, colorInfo.sat256, (to > COLOR_FULL) ? COLOR_FULL : to, steps, FALSE);
+}
+
+/* The last step of the byte scale is the first colour again: stay just before
+ * it, so that a lamp told 254 also says 254. */
+static u16 tuyaLight_hueByte256(u8 hue)
+{
+	return (hue >= ZCL_COLOR_ATTR_HUE_MAX) ? (u16)(COLOR_TURN - 1) : (u16)(((u16)hue) << 8);
+}
+
+static u16 tuyaLight_hueEnhanced256(u16 enhancedHue)
+{
+	return (u16)(((u32)enhancedHue * MOES_COLOR_TURN256) >> 16);
+}
+
+/*********************************************************************
+ * @fn      tuyaLight_moveToHueProcess
+ */
+static void tuyaLight_moveToHueProcess(zcl_colorCtrlMoveToHueCmd_t *cmd)
+{
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, cmd->transitionTime, FALSE);
+
+	tuyaLight_hueTo(tuyaLight_hueByte256(cmd->hue), cmd->direction, steps);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_moveHueProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_moveHueProcess(zcl_colorCtrlMoveHueCmd_t *cmd)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
-
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION);
-
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	colorInfo.currentHue256 = (u16)(pColor->currentHue) << 8;
-
-	switch(cmd->moveMode){
-		case COLOR_CTRL_MOVE_STOP:
-			colorInfo.stepHue256 = 0;
-			colorInfo.hueRemainingTime = 0;
-			break;
-		case COLOR_CTRL_MOVE_UP:
-			colorInfo.stepHue256 = (((s32)cmd->rate) << 8) / (10 * MOES_RAMP_STEPS_PER_DS);
-			colorInfo.hueRemainingTime = 0xFFFF;
-			break;
-		case COLOR_CTRL_MOVE_DOWN:
-			colorInfo.stepHue256 = ((-(s32)cmd->rate) << 8) / (10 * MOES_RAMP_STEPS_PER_DS);
-			colorInfo.hueRemainingTime = 0xFFFF;
-			break;
-		default:
-			break;
+	if(cmd->moveMode == COLOR_CTRL_MOVE_STOP){
+		colorInfo.hue.left = 0;
+		gLightCtx.lightAttrsChanged = TRUE;
+		return;
+	}
+	if(!cmd->rate){
+		return;
 	}
 
-	light_applyUpdate(&pColor->currentHue, &colorInfo.currentHue256, &colorInfo.stepHue256, &colorInfo.hueRemainingTime,
-							ZCL_COLOR_ATTR_HUE_MIN, ZCL_COLOR_ATTR_HUE_MAX, TRUE);
-
-	if(colorInfo.hueRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	(void)tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, 0, FALSE);
+	/* Round and round until it is stopped. */
+	tuyaLight_rampSet(&colorInfo.hue, colorInfo.hue256,
+					  (s32)colorInfo.hue256 + ((cmd->moveMode == COLOR_CTRL_MOVE_DOWN) ? -COLOR_TURN : COLOR_TURN),
+					  tuyaLight_rampTicks(COLOR_TURN, cmd->rate), TRUE);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_stepHueProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_stepHueProcess(zcl_colorCtrlStepHueCmd_t *cmd)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	s32 way = 0;
+	u16 steps;
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION);
-
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	colorInfo.currentHue256 = (u16)(pColor->currentHue) << 8;
-
-	colorInfo.hueRemainingTime = tuyaLight_colorSteps(cmd->transitionTime);
-
-	colorInfo.stepHue256 = (((s32)cmd->stepSize) << 8) / colorInfo.hueRemainingTime;
-
-	switch(cmd->stepMode){
-		case COLOR_CTRL_STEP_MODE_UP:
-			break;
-		case COLOR_CTRL_STEP_MODE_DOWN:
-			colorInfo.stepHue256 = -colorInfo.stepHue256;
-			break;
-		default:
-			break;
+	if(colorInfo.hue.left && !colorInfo.hue.byRate){
+		/* What is left of the turn it replaces. */
+		way = colorInfo.hue.to - tuyaLight_rampAt(&colorInfo.hue);
 	}
+	way += (cmd->stepMode == COLOR_CTRL_STEP_MODE_DOWN) ? -(((s32)cmd->stepSize) << 8) : (((s32)cmd->stepSize) << 8);
 
-	light_applyUpdate(&pColor->currentHue, &colorInfo.currentHue256, &colorInfo.stepHue256, &colorInfo.hueRemainingTime,
-							ZCL_COLOR_ATTR_HUE_MIN, ZCL_COLOR_ATTR_HUE_MAX, TRUE);
-
-	if(colorInfo.hueRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, cmd->transitionTime, FALSE);
+	tuyaLight_rampSet(&colorInfo.hue, colorInfo.hue256, (s32)colorInfo.hue256 + way, steps, FALSE);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_moveToSaturationProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_moveToSaturationProcess(zcl_colorCtrlMoveToSaturationCmd_t *cmd)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, cmd->transitionTime, FALSE);
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION);
-
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	colorInfo.currentSaturation256 = (u16)(pColor->currentSaturation) << 8;
-
-	colorInfo.saturationRemainingTime = tuyaLight_colorSteps(cmd->transitionTime);
-
-	colorInfo.stepSaturation256 = ((s32)(cmd->saturation - pColor->currentSaturation)) << 8;
-	colorInfo.stepSaturation256 /= (s32)colorInfo.saturationRemainingTime;
-
-	light_applyUpdate(&pColor->currentSaturation, &colorInfo.currentSaturation256, &colorInfo.stepSaturation256, &colorInfo.saturationRemainingTime,
-							ZCL_COLOR_ATTR_SATURATION_MIN, ZCL_COLOR_ATTR_SATURATION_MAX, FALSE);
-
-	if(colorInfo.saturationRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	tuyaLight_satTo(cmd->saturation, steps);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_moveSaturationProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_moveSaturationProcess(zcl_colorCtrlMoveSaturationCmd_t *cmd)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	s32 to = (cmd->moveMode == COLOR_CTRL_MOVE_DOWN) ? 0 : COLOR_FULL;
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION);
-
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	colorInfo.currentSaturation256 = (u16)(pColor->currentSaturation) << 8;
-
-	switch(cmd->moveMode){
-		case COLOR_CTRL_MOVE_STOP:
-			colorInfo.stepSaturation256 = 0;
-			colorInfo.saturationRemainingTime = 0;
-			break;
-		case COLOR_CTRL_MOVE_UP:
-			colorInfo.stepSaturation256 = (((s32)cmd->rate) << 8) / (10 * MOES_RAMP_STEPS_PER_DS);
-			colorInfo.saturationRemainingTime = 0xFFFF;
-			break;
-		case COLOR_CTRL_MOVE_DOWN:
-			colorInfo.stepSaturation256 = ((-(s32)cmd->rate) << 8) / (10 * MOES_RAMP_STEPS_PER_DS);
-			colorInfo.saturationRemainingTime = 0xFFFF;
-			break;
-		default:
-			break;
+	if(cmd->moveMode == COLOR_CTRL_MOVE_STOP){
+		colorInfo.sat.left = 0;
+		return;
+	}
+	if(!cmd->rate){
+		return;
 	}
 
-	light_applyUpdate(&pColor->currentSaturation, &colorInfo.currentSaturation256, &colorInfo.stepSaturation256, &colorInfo.saturationRemainingTime,
-							ZCL_COLOR_ATTR_SATURATION_MIN, ZCL_COLOR_ATTR_SATURATION_MAX, FALSE);
-
-	if(colorInfo.saturationRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	(void)tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, 0, FALSE);
+	tuyaLight_rampSet(&colorInfo.sat, colorInfo.sat256, to,
+					  tuyaLight_rampTicks(to - (s32)colorInfo.sat256, cmd->rate), TRUE);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_stepSaturationProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_stepSaturationProcess(zcl_colorCtrlStepSaturationCmd_t *cmd)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, cmd->transitionTime, FALSE);
+	s32 to = tuyaLight_rampGoal(&colorInfo.sat, colorInfo.sat256);
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION);
+	to += (cmd->stepMode == COLOR_CTRL_STEP_MODE_DOWN) ? -(((s32)cmd->stepSize) << 8) : (((s32)cmd->stepSize) << 8);
+	if(to < 0){ to = 0; }
+	if(to > COLOR_FULL){ to = COLOR_FULL; }
 
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_HUE_SATURATION;
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	colorInfo.currentSaturation256 = (u16)(pColor->currentSaturation) << 8;
-
-	colorInfo.saturationRemainingTime = tuyaLight_colorSteps(cmd->transitionTime);
-
-	colorInfo.stepSaturation256 = (((s32)cmd->stepSize) << 8) / colorInfo.saturationRemainingTime;
-
-	switch(cmd->stepMode){
-		case COLOR_CTRL_STEP_MODE_UP:
-			break;
-		case COLOR_CTRL_STEP_MODE_DOWN:
-			colorInfo.stepSaturation256 = -colorInfo.stepSaturation256;
-			break;
-		default:
-			break;
-	}
-
-	light_applyUpdate(&pColor->currentSaturation, &colorInfo.currentSaturation256, &colorInfo.stepSaturation256, &colorInfo.saturationRemainingTime,
-							ZCL_COLOR_ATTR_SATURATION_MIN, ZCL_COLOR_ATTR_SATURATION_MAX, FALSE);
-
-	if(colorInfo.saturationRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	tuyaLight_rampSet(&colorInfo.sat, colorInfo.sat256, to, steps, FALSE);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_moveToHueAndSaturationProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_moveToHueAndSaturationProcess(zcl_colorCtrlMoveToHueAndSaturationCmd_t *cmd)
 {
-	zcl_colorCtrlMoveToHueCmd_t moveToHueCmd;
-	zcl_colorCtrlMoveToSaturationCmd_t moveToSaturationCmd;
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, cmd->transitionTime, FALSE);
 
-	moveToHueCmd.hue = cmd->hue;
-	moveToHueCmd.direction = COLOR_CTRL_DIRECTION_SHORTEST_DISTANCE;
-	moveToHueCmd.transitionTime = cmd->transitionTime;
-
-	moveToSaturationCmd.saturation = cmd->saturation;
-	moveToSaturationCmd.transitionTime = cmd->transitionTime;
-
-	tuyaLight_moveToHueProcess(&moveToHueCmd);
-	tuyaLight_moveToSaturationProcess(&moveToSaturationCmd);
+	tuyaLight_hueTo(tuyaLight_hueByte256(cmd->hue), COLOR_CTRL_DIRECTION_SHORTEST_DISTANCE, steps);
+	tuyaLight_satTo(cmd->saturation, steps);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_moveToColorProcess
  *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
+ * @brief   A point in the x/y plane. The standard wants a straight line there,
+ *          which is what a crossfade of the LEDs is.
  */
 static void tuyaLight_moveToColorProcess(zcl_colorCtrlMoveToColorCmd_t *cmd)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	u16 hue256, sat256;
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_CURRENT_X_Y);
+	STATIC_ASSERT(MOES_COLOR_HUE_MAX == ZCL_COLOR_ATTR_HUE_MAX);
+	STATIC_ASSERT(MOES_COLOR_SAT_MAX == ZCL_COLOR_ATTR_SATURATION_MAX);
 
-	pColor->colorMode = ZCL_COLOR_MODE_CURRENT_X_Y;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_CURRENT_X_Y;
+	(void)tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_X_Y, cmd->transitionTime, TRUE);
+
 	/* Reportable ZCL state: z2m's tuyaLight converter reads CurrentX/CurrentY
 	 * after a MoveToColor and configures reporting for both. */
 	pColor->currentX = cmd->colorX;
 	pColor->currentY = cmd->colorY;
 
-	/* Build 20: XY must actually reach the LEDs. Both render paths route every
-	 * non-colour-temperature mode through hsvToRGB(currentHue,
-	 * currentSaturation, ...), and no XY command ever wrote those fields - so
-	 * a colour change moved attributes while the light held its previous
-	 * output. Derive the equivalent HSV here and the established, proven
-	 * output path renders it with no second transform to keep calibrated. */
-	xyToHueSat(pColor->currentX, pColor->currentY,
-			   &pColor->currentHue, &pColor->currentSaturation);
+	/* Build 20: the LEDs are drawn from hue and saturation, so leave the same
+	 * colour there. */
+	moes_xyToHueSat256(cmd->colorX, cmd->colorY, &hue256, &sat256);
+	colorInfo.hue.left = 0;
+	colorInfo.sat.left = 0;
+	tuyaLight_colorSetHue(hue256);
+	tuyaLight_colorSetSat(sat256);
 
-	colorInfo.hueRemainingTime = 0;
-	colorInfo.saturationRemainingTime = 0;
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	/* Apply it. Without this the new colour waits for some unrelated later
-	 * refresh (an on/off or level command) before it becomes visible. */
-	light_fresh();
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_enhancedMoveToHueProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_enhancedMoveToHueProcess(zcl_colorCtrlEnhancedMoveToHueCmd_t *cmd)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
-	zcl_colorCtrlMoveToHueCmd_t moveToHueCmd;
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, cmd->transitionTime, FALSE);
 
-	/* Build 20: this was a stub - it set the colour mode, ran a switch with
-	 * four empty cases and returned success, so an enhanced hue command
-	 * changed nothing at all. The output stage has no 16-bit hue resolution,
-	 * so scale the enhanced hue onto the 8-bit hue the render path uses and
-	 * reuse the proven transition handler instead of duplicating it. */
-	moveToHueCmd.hue = (u8)(((u32)cmd->enhancedHue * ZCL_COLOR_ATTR_HUE_MAX) / 0xFFFF);
-	moveToHueCmd.direction = cmd->direction;
-	moveToHueCmd.transitionTime = cmd->transitionTime;
-
-	tuyaLight_moveToHueProcess(&moveToHueCmd);
-
-	/* The command was an enhanced one even though the rendered resolution is
-	 * 8-bit; report the enhanced mode so the attribute is not a lie. */
 	pColor->enhancedColorMode = ZCL_ENHANCED_COLOR_MODE_CURRENT_HUE_SATURATION;
+	tuyaLight_hueTo(tuyaLight_hueEnhanced256(cmd->enhancedHue), cmd->direction, steps);
+	tuyaLight_colorGo();
 }
 
-/* Build 20: tuyaLight_enhancedMoveHueProcess() and
- * tuyaLight_enhancedStepHueProcess() are deleted, not merely unhooked.
- * Both were stubs whose switch statements had empty cases: they set the
- * colour mode, changed no hue and reported success. Their dispatch cases
- * now return ZCL_STA_UNSUP_CLUSTER_COMMAND, matching how Build 19 handles
- * MoveColor/StepColor. Keeping the bodies around only produced
- * defined-but-not-used warnings and invited someone to re-wire them. */
+/* Build 20: EnhancedMoveHue and EnhancedStepHue are refused, not silently
+ * accepted: see the dispatcher. */
 
 /*********************************************************************
  * @fn      tuyaLight_enhancedMoveToHueAndSaturationProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_enhancedMoveToHueAndSaturationProcess(zcl_colorCtrlEnhancedMoveToHueAndSaturationCmd_t *cmd)
 {
-	zcl_colorCtrlEnhancedMoveToHueCmd_t enhancedMoveToHueCmd;
-	zcl_colorCtrlMoveToSaturationCmd_t moveToSaturationCmd;
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, cmd->transitionTime, FALSE);
 
-	enhancedMoveToHueCmd.enhancedHue = cmd->enhancedHue;
-	enhancedMoveToHueCmd.direction = COLOR_CTRL_DIRECTION_SHORTEST_DISTANCE;
-	enhancedMoveToHueCmd.transitionTime = cmd->transitionTime;
-
-	moveToSaturationCmd.saturation = cmd->saturation;
-	moveToSaturationCmd.transitionTime = cmd->transitionTime;
-
-	tuyaLight_enhancedMoveToHueProcess(&enhancedMoveToHueCmd);
-	tuyaLight_moveToSaturationProcess(&moveToSaturationCmd);
+	pColor->enhancedColorMode = ZCL_ENHANCED_COLOR_MODE_CURRENT_HUE_SATURATION;
+	tuyaLight_hueTo(tuyaLight_hueEnhanced256(cmd->enhancedHue), COLOR_CTRL_DIRECTION_SHORTEST_DISTANCE, steps);
+	tuyaLight_satTo(cmd->saturation, steps);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_colorLoopSetProcess
  *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
+ * @brief   Round the hue circle until told otherwise. Build 45: until now this
+ *          was accepted and did nothing, while zigbee2mqtt offers it as an
+ *          effect. A white lamp has no hue to turn: it loops in full colour and
+ *          is white again afterwards.
  */
 static void tuyaLight_colorLoopSetProcess(zcl_colorCtrlColorLoopSetCmd_t *cmd)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	bool run = pColor->colorLoopActive;
 
 	if(cmd->updateFlags.bits.direction){
 		pColor->colorLoopDirection = cmd->direction;
@@ -886,219 +727,138 @@ static void tuyaLight_colorLoopSetProcess(zcl_colorCtrlColorLoopSetCmd_t *cmd)
 	}
 
 	if(cmd->updateFlags.bits.action){
-		switch(cmd->action){
-			case COLOR_LOOP_SET_DEACTION:
-				break;
-			case COLOR_LOOP_SET_ACTION_FROM_COLOR_LOOP_START_ENHANCED_HUE:
-				break;
-			case COLOR_LOOP_SET_ACTION_FROM_ENHANCED_CURRENT_HUE:
-				break;
-			default:
-				break;
+		if(cmd->action == COLOR_LOOP_SET_DEACTION){
+			if(run){
+				tuyaLight_colorLoopEnd(10);
+				tuyaLight_colorGo();
+			}
+			return;
 		}
+
+		if(!run){
+			u8 mode = pColor->colorMode;
+
+			(void)tuyaLight_colorBegin(ZCL_COLOR_MODE_CURRENT_HUE_SATURATION, 0, FALSE);
+			colorLoopBack.mode = mode;
+			colorLoopBack.hue256 = colorInfo.hue256;
+			colorLoopBack.sat256 = colorInfo.sat256;
+			pColor->colorLoopStoredEnhancedHue = (u16)(((u32)colorInfo.hue256 << 16) / MOES_COLOR_TURN256);
+			if(mode == ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS){
+				tuyaLight_colorSetSat(COLOR_FULL);
+			}
+		}
+		if(cmd->action == COLOR_LOOP_SET_ACTION_FROM_COLOR_LOOP_START_ENHANCED_HUE){
+			tuyaLight_colorSetHue(tuyaLight_hueEnhanced256(pColor->colorLoopStartEnhancedHue));
+		}
+		run = TRUE;
+	}
+
+	if(run){
+		/* Also after a change of only the direction or the time. */
+		pColor->colorLoopActive = TRUE;
+		pColor->enhancedColorMode = ZCL_ENHANCED_COLOR_MODE_CURRENT_HUE_SATURATION;
+		tuyaLight_rampSet(&colorInfo.hue, colorInfo.hue256,
+						  (s32)colorInfo.hue256 + (pColor->colorLoopDirection ? COLOR_TURN : -COLOR_TURN),
+						  (pColor->colorLoopTime ? (u32)pColor->colorLoopTime : 1u) * COLOR_TICKS_PER_SECOND, TRUE);
+		tuyaLight_colorGo();
 	}
 }
 
-#endif	/* COLOR_RGB_SUPPORT */
-
-#if COLOR_CCT_SUPPORT
-
 /*********************************************************************
- * @fn      tuyaLight_moveToColorTemperatureProcess
+ * @fn      tuyaLight_ctLimit
  *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
+ * @brief   Into the range of this lamp, and of the command if it names one.
  */
-static void tuyaLight_moveToColorTemperatureProcess(zcl_colorCtrlMoveToColorTemperatureCmd_t *cmd)
+static s32 tuyaLight_ctLimit(s32 mireds256, u16 minMireds, u16 maxMireds)
 {
 	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS);
-
-	pColor->colorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-#if COLOR_RGB_SUPPORT
-	colorInfo.hueRemainingTime = 0;
-	colorInfo.saturationRemainingTime = 0;
-#endif
-
-	colorInfo.colorTempMinMireds = pColor->colorTempPhysicalMinMireds;
-	colorInfo.colorTempMaxMireds = pColor->colorTempPhysicalMaxMireds;
-
-	colorInfo.currentColorTemp256 = (u32)(pColor->colorTemperatureMireds) << 8;
-
-	colorInfo.colorTempRemainingTime = tuyaLight_colorSteps(cmd->transitionTime);
-
-	colorInfo.stepColorTemp256 = ((s32)(cmd->colorTemperature - pColor->colorTemperatureMireds)) << 8;
-	colorInfo.stepColorTemp256 /= (s32)colorInfo.colorTempRemainingTime;
-
-	light_applyUpdate_16(&pColor->colorTemperatureMireds, &colorInfo.currentColorTemp256, &colorInfo.stepColorTemp256, &colorInfo.colorTempRemainingTime,
-							colorInfo.colorTempMinMireds, colorInfo.colorTempMaxMireds, FALSE);
-
-	if(colorInfo.colorTempRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
+	if(minMireds < pColor->colorTempPhysicalMinMireds){
+		minMireds = pColor->colorTempPhysicalMinMireds;
 	}
+	if(!maxMireds || (maxMireds > pColor->colorTempPhysicalMaxMireds)){
+		maxMireds = pColor->colorTempPhysicalMaxMireds;
+	}
+
+	if(mireds256 < (((s32)minMireds) << 8)){ mireds256 = ((s32)minMireds) << 8; }
+	if(mireds256 > (((s32)maxMireds) << 8)){ mireds256 = ((s32)maxMireds) << 8; }
+	return mireds256;
+}
+
+/* The temperature now, with the fraction a slide is on. */
+static s32 tuyaLight_ctNow(void)
+{
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+
+	return colorInfo.ct.left ? tuyaLight_rampAt(&colorInfo.ct) : (((s32)pColor->colorTemperatureMireds) << 8);
+}
+
+/*********************************************************************
+ * @fn      tuyaLight_moveToColorTemperatureProcess
+ */
+static void tuyaLight_moveToColorTemperatureProcess(zcl_colorCtrlMoveToColorTemperatureCmd_t *cmd)
+{
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS, cmd->transitionTime, FALSE);
+
+	tuyaLight_rampSet(&colorInfo.ct, tuyaLight_ctNow(),
+					  tuyaLight_ctLimit(((s32)cmd->colorTemperature) << 8, 0, 0), steps, FALSE);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_moveColorTemperatureProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_moveColorTemperatureProcess(zcl_colorCtrlMoveColorTemperatureCmd_t *cmd)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	s32 from, to;
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS);
-
-	pColor->colorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-#if COLOR_RGB_SUPPORT
-	colorInfo.hueRemainingTime = 0;
-	colorInfo.saturationRemainingTime = 0;
-#endif
-
-	if(cmd->colorTempMinMireds){
-		colorInfo.colorTempMinMireds = (cmd->colorTempMinMireds < pColor->colorTempPhysicalMinMireds) ? pColor->colorTempPhysicalMinMireds
-																									  : cmd->colorTempMinMireds;
-	}else{
-		colorInfo.colorTempMinMireds = pColor->colorTempPhysicalMinMireds;
+	if(cmd->moveMode == COLOR_CTRL_MOVE_STOP){
+		colorInfo.ct.left = 0;
+		return;
+	}
+	if(!cmd->rate){
+		return;
 	}
 
-	if(cmd->colorTempMaxMireds){
-		colorInfo.colorTempMaxMireds = (cmd->colorTempMaxMireds > pColor->colorTempPhysicalMaxMireds) ? pColor->colorTempPhysicalMaxMireds
-																									  : cmd->colorTempMaxMireds;
-	}else{
-		colorInfo.colorTempMaxMireds = pColor->colorTempPhysicalMaxMireds;
-	}
-
-	colorInfo.currentColorTemp256 = (u32)(pColor->colorTemperatureMireds) << 8;
-
-	switch(cmd->moveMode){
-		case COLOR_CTRL_MOVE_STOP:
-			colorInfo.stepColorTemp256 = 0;
-			colorInfo.colorTempRemainingTime = 0;
-			break;
-		case COLOR_CTRL_MOVE_UP:
-			colorInfo.stepColorTemp256 = (((s32)cmd->rate) << 8) / (10 * MOES_RAMP_STEPS_PER_DS);
-			colorInfo.colorTempRemainingTime = 0xFFFF;
-			break;
-		case COLOR_CTRL_MOVE_DOWN:
-			colorInfo.stepColorTemp256 = ((-(s32)cmd->rate) << 8) / (10 * MOES_RAMP_STEPS_PER_DS);
-			colorInfo.colorTempRemainingTime = 0xFFFF;
-			break;
-		default:
-			break;
-	}
-
-	light_applyUpdate_16(&pColor->colorTemperatureMireds, &colorInfo.currentColorTemp256, &colorInfo.stepColorTemp256, &colorInfo.colorTempRemainingTime,
-							colorInfo.colorTempMinMireds, colorInfo.colorTempMaxMireds, FALSE);
-
-	if(colorInfo.colorTempRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	(void)tuyaLight_colorBegin(ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS, 0, FALSE);
+	from = tuyaLight_ctNow();
+	to = tuyaLight_ctLimit((cmd->moveMode == COLOR_CTRL_MOVE_DOWN) ? 0 : (((s32)0xFFFF) << 8),
+						   cmd->colorTempMinMireds, cmd->colorTempMaxMireds);
+	tuyaLight_rampSet(&colorInfo.ct, from, to, tuyaLight_rampTicks(to - from, cmd->rate), TRUE);
+	tuyaLight_colorGo();
 }
 
 /*********************************************************************
  * @fn      tuyaLight_stepColorTemperatureProcess
- *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
  */
 static void tuyaLight_stepColorTemperatureProcess(zcl_colorCtrlStepColorTemperatureCmd_t *cmd)
 {
-	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	u16 steps = tuyaLight_colorBegin(ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS, cmd->transitionTime, FALSE);
+	s32 from = tuyaLight_ctNow();
+	s32 to = tuyaLight_rampGoal(&colorInfo.ct, from);
 
-	tuyaLight_updateColorMode(ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS);
-
-	pColor->colorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-	pColor->enhancedColorMode = ZCL_COLOR_MODE_COLOR_TEMPERATURE_MIREDS;
-#if COLOR_RGB_SUPPORT
-	colorInfo.hueRemainingTime = 0;
-	colorInfo.saturationRemainingTime = 0;
-#endif
-
-	if(cmd->colorTempMinMireds){
-		colorInfo.colorTempMinMireds = (cmd->colorTempMinMireds < pColor->colorTempPhysicalMinMireds) ? pColor->colorTempPhysicalMinMireds
-																									  : cmd->colorTempMinMireds;
-	}else{
-		colorInfo.colorTempMinMireds = pColor->colorTempPhysicalMinMireds;
-	}
-
-	if(cmd->colorTempMaxMireds){
-		colorInfo.colorTempMaxMireds = (cmd->colorTempMaxMireds > pColor->colorTempPhysicalMaxMireds) ? pColor->colorTempPhysicalMaxMireds
-																									  : cmd->colorTempMaxMireds;
-	}else{
-		colorInfo.colorTempMaxMireds = pColor->colorTempPhysicalMaxMireds;
-	}
-
-	colorInfo.currentColorTemp256 = (u32)(pColor->colorTemperatureMireds) << 8;
-
-	colorInfo.colorTempRemainingTime = tuyaLight_colorSteps(cmd->transitionTime);
-
-	colorInfo.stepColorTemp256 = (((s32)cmd->stepSize) << 8) / colorInfo.colorTempRemainingTime;
-
-	switch(cmd->stepMode){
-		case COLOR_CTRL_STEP_MODE_UP:
-			break;
-		case COLOR_CTRL_STEP_MODE_DOWN:
-			colorInfo.stepColorTemp256 = -colorInfo.stepColorTemp256;
-			break;
-		default:
-			break;
-	}
-
-	light_applyUpdate_16(&pColor->colorTemperatureMireds, &colorInfo.currentColorTemp256, &colorInfo.stepColorTemp256, &colorInfo.colorTempRemainingTime,
-							colorInfo.colorTempMinMireds, colorInfo.colorTempMaxMireds, FALSE);
-
-	if(colorInfo.colorTempRemainingTime){
-		tuyaLight_colorTimerStop();
-		colorTimerEvt = TL_ZB_TIMER_SCHEDULE(tuyaLight_colorTimerEvtCb, NULL, ZCL_COLOR_CHANGE_INTERVAL);
-	}else{
-		tuyaLight_colorTimerStop();
-	}
+	to += (cmd->stepMode == COLOR_CTRL_STEP_MODE_DOWN) ? -(((s32)cmd->stepSize) << 8) : (((s32)cmd->stepSize) << 8);
+	tuyaLight_rampSet(&colorInfo.ct, from,
+					  tuyaLight_ctLimit(to, cmd->colorTempMinMireds, cmd->colorTempMaxMireds), steps, FALSE);
+	tuyaLight_colorGo();
 }
-
-#endif
 
 /*********************************************************************
  * @fn      tuyaLight_stopMoveStepProcess
  *
- * @brief
- *
- * @param   cmd
- *
- * @return  None
+ * @brief   Stay here. A crossfade has no "here" to stay at and runs out, and the
+ *          standard leaves a colour loop alone.
  */
 static void tuyaLight_stopMoveStepProcess(void)
 {
-	//zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
+	zcl_lightColorCtrlAttr_t *pColor = zcl_colorAttrGet();
 
-#if COLOR_RGB_SUPPORT
-	colorInfo.hueRemainingTime = 0;
-	colorInfo.saturationRemainingTime = 0;
-#endif
-#if COLOR_CCT_SUPPORT
-	colorInfo.colorTempRemainingTime = 0;
-#endif
-
-	tuyaLight_colorTimerStop();
+	if(!pColor->colorLoopActive){
+		colorInfo.hue.left = 0;
+	}
+	colorInfo.sat.left = 0;
+	colorInfo.ct.left = 0;
+	gLightCtx.lightAttrsChanged = TRUE;
 }
 
 /*********************************************************************
@@ -1116,7 +876,6 @@ status_t tuyaLight_colorCtrlCb(zclIncomingAddrInfo_t *pAddrInfo, u8 cmdId, void 
 {
 	if(pAddrInfo->dstEp == TUYA_LIGHT_ENDPOINT){
 		switch(cmdId){
-#if COLOR_RGB_SUPPORT
 			case ZCL_CMD_LIGHT_COLOR_CONTROL_MOVE_TO_HUE:
 				tuyaLight_moveToHueProcess((zcl_colorCtrlMoveToHueCmd_t *)cmdPayload);
 				break;
@@ -1162,8 +921,6 @@ status_t tuyaLight_colorCtrlCb(zclIncomingAddrInfo_t *pAddrInfo, u8 cmdId, void 
 			case ZCL_CMD_LIGHT_COLOR_CONTROL_COLOR_LOOP_SET:
 				tuyaLight_colorLoopSetProcess((zcl_colorCtrlColorLoopSetCmd_t *)cmdPayload);
 				break;
-#endif
-#if COLOR_CCT_SUPPORT
 			case ZCL_CMD_LIGHT_COLOR_CONTROL_MOVE_TO_COLOR_TEMPERATURE:
 				tuyaLight_moveToColorTemperatureProcess((zcl_colorCtrlMoveToColorTemperatureCmd_t *)cmdPayload);
 				break;
@@ -1173,7 +930,6 @@ status_t tuyaLight_colorCtrlCb(zclIncomingAddrInfo_t *pAddrInfo, u8 cmdId, void 
 			case ZCL_CMD_LIGHT_COLOR_CONTROL_STEP_COLOR_TEMPERATURE:
 				tuyaLight_stepColorTemperatureProcess((zcl_colorCtrlStepColorTemperatureCmd_t *)cmdPayload);
 				break;
-#endif
 			case ZCL_CMD_LIGHT_COLOR_CONTROL_STOP_MOVE_STEP:
 				tuyaLight_stopMoveStepProcess();
 				break;

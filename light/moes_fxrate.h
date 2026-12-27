@@ -143,12 +143,36 @@ unsigned int moes_fxEffectivePhase(unsigned int phaseDeg, unsigned char index, u
 unsigned int moes_fxPhaseOffsetMs(unsigned int periodMs, unsigned int phaseDeg);
 
 /*
- * LEVEL FADE (build 36). Linear ramp from one show level to another over
- * fadeMs; elapsed at or beyond fadeMs returns `to`. fadeMs 0 is an instant
- * cut. Integer only, monotonic in elapsed.
+ * FADES (build 36; in 8.8 since build 45, so that a slow one does not climb in
+ * visible steps). Linear from one value to another over fadeMs; at or beyond
+ * fadeMs it is exactly `to`. Values up to 65280, fadeMs up to 65535.
+ *
+ * moes_fxFadeTurn() goes the shorter way round a circle of `turn`.
  */
-unsigned char moes_fxFadeLevel(unsigned char from, unsigned char to,
-                               unsigned int elapsedMs, unsigned int fadeMs);
+unsigned int moes_fxFade(unsigned int from, unsigned int to,
+                         unsigned int elapsedMs, unsigned int fadeMs);
+unsigned int moes_fxFadeTurn(unsigned int from, unsigned int to, unsigned int turn,
+                             unsigned int elapsedMs, unsigned int fadeMs);
+
+/* x of p, as a share of `full` (at most 65535). x < p; p may be any length. */
+unsigned int moes_fxShare(unsigned int x, unsigned int p, unsigned int full);
+
+/* A smooth hump, |sin|, twice per period: position 0..65535 of the period to
+ * 0..65280. (Build 45: 64 steps per period before, plainly visible in a slow
+ * pulse.) */
+unsigned int moes_fxHump(unsigned int position);
+
+/*
+ * DRAWS (build 45). Which lamps strobe, worked out by every lamp for itself.
+ *
+ * The seed puts the lamps first..last in a random order, a ring. Draw number n
+ * takes the next `max` of them from place n * max on, and between min and max of
+ * those strobe, how many again from the seed. So the number is exact without a
+ * single message, everybody gets a turn before anybody gets a second one, and
+ * as long as the ring has 2 * max places nobody is picked twice running.
+ */
+int moes_fxDrawPicked(unsigned int seed, unsigned char number, unsigned char first, unsigned char last,
+                      unsigned char min, unsigned char max, unsigned char index);
 
 #ifdef __cplusplus
 }
