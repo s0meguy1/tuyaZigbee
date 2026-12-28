@@ -206,7 +206,12 @@ bootloader copies by the length in the image. Two things follow:
   lamp. `tools/verify_artifact.py` refuses to build it. If the firmware ever needs
   the room, move `MOES_SHOWS_START` up and give up slots, in the same change.
 * **Going back to build 48 or older empties the slots.** Those builds look for shows
-  among the settings, where build 50 has removed them. Everything else is kept.
+  among the settings, where build 50 has removed them. Everything else is kept. Over
+  the air it takes zigbee2mqtt's downgrade request
+  (`bridge/request/device/ota_update/update/downgrade`), because a plain one only offers
+  a higher number; 50 to 48 took two minutes on the bench, and the lamp stayed dark.
+  When build 50 comes back, its shows are there again, except in a slot where the older
+  build has stored one since: that one stays.
 
 **Why this one is dangerous:** it is the only code besides the updater that erases and
 programs flash by address. Every address comes from `showAt()`, and compile-time checks
