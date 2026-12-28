@@ -106,6 +106,7 @@ class Counting(unittest.TestCase):
             writes += lamp._int("sim_writes") if n else 0
             lamp.reboot(4000)
             self.assertEqual((num(lamp, STARTS), num(lamp, FAULTS)), (n + 2, n + 1))
+        writes -= 200 * 4                     # the number on its messages, which the library stores at every start
         self.assertLess(writes, 600)          # the settings page holds 3584 bytes
         lamp.run(61000)
         lamp.cycle(2000)
@@ -199,6 +200,7 @@ class Wipes(unittest.TestCase):
 
     def counter(self, lamp, value=None):
         if value is not None:
+            ctypes.c_uint32.from_address(ctypes.addressof(ctypes.c_uint8.in_dll(lamp.lib, "ss_ib")) + 4).value = value
             lamp.lib.nv_nwkFrameCountSaveToFlash(value)
             return value
         v = ctypes.c_uint32(0)
@@ -219,11 +221,16 @@ class Wipes(unittest.TestCase):
         lamp.reboot(2000)
         self.assertEqual((num(lamp, REASON), num(lamp, LAST_WIPE)), (reason, wipe))
         self.assertEqual((num(lamp, STARTS), num(lamp, FAULTS)), (1, 0))
-        self.assertEqual(self.counter(lamp), 1024 * 39)      # neighbours still know the lamp
+        self.known(lamp)
         lamp.joined = True
         lamp.cycle(2000)
         self.assertEqual((num(lamp, REASON), num(lamp, LAST_WIPE)), (POWER, wipe))
-        self.assertEqual(self.counter(lamp), 1024 * 39)
+        self.known(lamp)
+
+    def known(self, lamp):
+        """The neighbours still know the lamp: the number on its messages goes on from where it was."""
+        self.assertGreaterEqual(self.counter(lamp), 1024 * 39)
+        self.assertLess(self.counter(lamp), 1024 * 39 + 20000)
 
     def test_gesture(self):
         lamp = self.in_use()

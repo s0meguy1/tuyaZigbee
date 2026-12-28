@@ -350,9 +350,38 @@ extern u8 aps_groupTblNvInit(void);
 
 static bdb_appCb_t *bdbCb;
 
+/* ---- the number on the lamp's own messages ----
+ * As the library has it (disassembly of ss_zdoInit, bdb_outgoingFrameCountUpdate and
+ * zdo_ssInfoUpdate): a start goes on 1024 after the stored number and stores that; later
+ * a pass of the main loop stores it when it finds it at an exact multiple of 1024. */
+ss_info_base_t ss_ib;
+EXPORT int sim_frames;                /* messages the lamp sends in every pass */
+EXPORT u32 sim_sentNumber;            /* the number on the last one */
+static void numberLoad(void)
+{
+	u32 n = 0;
+
+	ss_ib.outgoingFrameCounter = (nv_nwkFrameCountFromFlash(&n) == NV_SUCC) ? n : 0;
+}
+static void numberStart(void)
+{
+	ss_ib.outgoingFrameCounter += 1024;
+	nv_nwkFrameCountSaveToFlash(ss_ib.outgoingFrameCounter);
+}
+static void numberPass(void)
+{
+	ss_ib.outgoingFrameCounter += sim_frames;
+	if(sim_frames){ sim_sentNumber = ss_ib.outgoingFrameCounter; }
+	if(!(ss_ib.outgoingFrameCounter & 0x3FF) && sim_joined){
+		ss_ib.outgoingFrameCounter++;
+		nv_nwkFrameCountSaveToFlash(ss_ib.outgoingFrameCounter);
+	}
+}
+
 void zb_init(void)
 {
 	nv_init(FALSE);
+	numberLoad();
 	for(int i = 0; i < APS_GROUP_TABLE_NUM; i++){ aps_group_tbl[i].group_addr = 0xFFFF; }
 	aps_groupTblNvInit();
 	aps_init_group_num_set();
@@ -424,6 +453,7 @@ u8 bdb_init(af_simple_descriptor_t *d, bdb_commissionSetting_t *s, bdb_appCb_t *
 	(void)d; (void)repower;
 	sim_touchlink = s->touchlinkEnable;
 	bdbCb = cb;
+	if(sim_joined){ numberStart(); }
 	return 0;
 }
 void bdb_zdoStartDevCnf(zdo_start_device_confirm_t *c){ (void)c; }
@@ -776,6 +806,7 @@ static void step(void)
 	confirms();
 	links();
 	if(idleTask){ idleTask(); }
+	numberPass();
 }
 
 EXPORT int sim_boot(void)

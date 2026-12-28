@@ -64,6 +64,7 @@ static u8   s_saveAt;			/* s since the start, 0 = done */
 static u8   s_announceIn;		/* s, 0 = not */
 static u8   s_announces;		/* how many so far */
 static bool s_announceSoon;		/* the hub waits for it */
+static bool s_newBuild;
 static u32  s_checkAt, s_checkEnd, s_checkSum;
 
 static u16 health_add(u16 a, u16 b)
@@ -90,7 +91,8 @@ void moes_healthInit(void)
 	fault = moes_bootMarkIsFault(reason);
 	/* The same build can be installed again too, over a damaged one. Not after a
 	 * fault: one message can cause it in the whole house, and again at every start. */
-	s_announceSoon = (item.build != HEALTH_BUILD) || (reason == MOES_RESTART_UPDATE) || (reason == MOES_RESTART_HUB);
+	s_newBuild = (item.build != HEALTH_BUILD);
+	s_announceSoon = s_newBuild || (reason == MOES_RESTART_UPDATE) || (reason == MOES_RESTART_HUB);
 
 	/* Every start that is not in the settings yet came after a fault: see below. */
 	g_moesHealth.starts = health_add(item.starts, unsaved + 1);
@@ -117,6 +119,11 @@ void moes_healthInit(void)
 bool moes_healthCrashing(void)
 {
 	return moes_bootMarkIsFault(g_moesBootMarkPrev) && (moes_bootMarkUnsaved() >= HEALTH_CRASHES);
+}
+
+bool moes_healthNewBuild(void)
+{
+	return s_newBuild;
 }
 
 static void health_save(void)

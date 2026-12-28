@@ -223,6 +223,30 @@ all sixteen slots full, an update over the air, the checksums of all sixteen com
 The host tests cut the power at every single flash operation, but their flash is an
 array in a PC.
 
+## 10. The number on the lamp's own messages — `light/moes_hub.c`
+
+Every message carries a number, and whoever hears it ignores it unless the number is
+higher than the last one from this lamp. The lamp has to go on above it after a restart,
+so it is stored in flash (module 4). The library does that only when a pass of the main
+loop finds the number at an exact multiple of 1024, and two messages in one pass step
+over it. `numberKeep()` stores it by distance (build 52). When it is wrong, the lamp
+obeys, but its answers and reports are lost for about two minutes after a restart: it
+looks like a lamp that is out of reach.
+
+* **Never let two stored numbers lie more than 1024 apart.** At the next start
+  `nv_nwkFrameCountFromFlash()` takes the later one for damaged and goes on from the
+  earlier one. That is why the first start with a new build goes up in four steps and
+  stores each.
+* **`numberKeep()` comes first in `moes_hubTask()`**, before a start can send anything.
+* **Never write a lower number**, not in a test either. A bench tool that did so into a
+  lamp that had just restarted looked exactly like the fault itself.
+* A wipe keeps the number on purpose: `nv_resetToFactoryNew()` leaves module 4 alone.
+
+**On the bench:** move the number past a multiple in steps, leave it there for 35 seconds
+(the neighbours learn it from the status message the lamp sends every 15 seconds),
+restart, and ask the lamp from the hub every second or so. With less than those 35
+seconds the fault does not show, and an old build passes.
+
 ## The rule that underpins all of these
 
 **A successful ZCL command or attribute readback does not prove LED output, and

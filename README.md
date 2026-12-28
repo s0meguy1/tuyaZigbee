@@ -302,6 +302,20 @@ Full procedure — including the SWire backup that is the only thing making this
 reversible — is in
 [docs/moes_ts0505b_conversion.md](docs/moes_ts0505b_conversion.md).
 
+### Build 52: heard right after a restart
+
+A small repair, and nothing else: shows, settings and messages are those of build 50.
+
+After about one restart in fifty a fixture did what it was told, but its answers and
+reports were lost for up to two minutes. The number that every Zigbee message carries had
+gone back a little, and the other devices ignore such messages. The vendor's library
+stores that number only if it looks at exactly the right moment. This build stores it by
+distance, and the first start after an update goes well ahead.
+
+Measured on the bench, with the same forced jump before the restart: build 50 left 41 of
+144 questions unanswered, build 52 none of 48. What to look out for in the code:
+[DANGER_ZONES.md](DANGER_ZONES.md) #10.
+
 ### Build 50: long light shows
 
 The area an update is received into is almost twice as big as an update. Its end, 136

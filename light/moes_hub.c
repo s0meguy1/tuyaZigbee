@@ -16,6 +16,7 @@
 #include "tuyaLightCtrl.h"
 #include "light_effects.h"
 #include "moes_bootmark.h"
+#include "moes_health.h"
 #include "moes_hub.h"
 
 #if MOES_TS0505B
@@ -44,6 +45,10 @@
 #define HEARD_LATELY_S      (20 * 60)	/* else it is gone again */
 #define LINKS_GONE_S        60		/* after 45 s of silence the library forgets how well it heard a neighbour */
 #define RESTART_DARK_S      300		/* nobody is about to switch it on again */
+
+#define NUMBER_EVERY        512		/* messages between two numbers in the flash */
+#define NUMBER_JUMP         1024	/* the library takes the last of two numbers further apart than this for damaged */
+#define NUMBER_JUMPS        4
 
 /* What it does after the first, second ... question in a row without an answer. */
 enum{ LADDER_AGAIN, LADDER_WAY1, LADDER_WAY2, LADDER_WAY3, LADDER_FORGET, LADDER_STEPS };
@@ -418,10 +423,45 @@ void moes_hubSent(void *arg)
 	}
 }
 
+/* ---- the number on our own messages ----
+ *
+ * Every neighbour, the hub too, ignores a message whose number is not higher than the
+ * last one it had from this lamp. So a start must never go on below the number the lamp
+ * had before. The library starts 1024 after the one in the flash, and stores it when a
+ * pass of the main loop finds it at an exact multiple of 1024 (zdo_ssInfoUpdate). When
+ * two messages went out in that pass, it is past it, and nothing is stored for another
+ * 1024: a restart in that time began up to 1023 too low. The lamp did as it was told, but
+ * nobody heard it, for just under two minutes on the bench: then moes_hubTask had found another
+ * way to the hub. That hit one lamp in fifty at each of the updates of 2026-12-26 and 27
+ * (build 52).
+ *
+ * So the lamp stores it too, by the distance and not by the exact number. The first start
+ * with a new build jumps ahead, before its first message: the build before may have been
+ * one that missed some. */
+static void numberKeep(void)
+{
+	static u32 stored;
+	u32 now = ss_ib.outgoingFrameCounter;
+
+	if(!stored){
+		for(u8 i = 0; moes_healthNewBuild() && (i < NUMBER_JUMPS); i++){
+			now += NUMBER_JUMP;
+			nv_nwkFrameCountSaveToFlash(now);
+		}
+		ss_ib.outgoingFrameCounter = now;
+	}else if(now - stored >= NUMBER_EVERY){
+		nv_nwkFrameCountSaveToFlash(now);
+	}else{
+		return;
+	}
+	stored = now;
+}
+
 void moes_hubTask(void)
 {
 	u8 news = s.news;
 
+	numberKeep();
 	s.news = NEWS_NONE;
 	if(news == NEWS_ANSWERED){
 		answered();

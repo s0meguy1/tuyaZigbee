@@ -68,6 +68,9 @@ void moes_healthInit(void);
  * within a minute. A start that lasts longer ends the row, and so does a power cut. */
 bool moes_healthCrashing(void);
 
+/* The start before this one was with another build, or left no record. */
+bool moes_healthNewBuild(void);
+
 /* On every pass of the main loop. */
 void moes_healthTask(void);
 
