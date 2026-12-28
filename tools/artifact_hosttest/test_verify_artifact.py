@@ -16,8 +16,8 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 import verify_artifact  # noqa: E402
 
 
-def make_raw(version: int, build_id: str) -> bytes:
-    data = bytearray(b"\xff" * 0x80)
+def make_raw(version: int, build_id: str, size: int = 0x80) -> bytes:
+    data = bytearray(b"\xff" * size)
     struct.pack_into("<I", data, 2, version)
     data[6:8] = verify_artifact.RAW_MAGIC
     data[8:12] = verify_artifact.RAW_KNLT
@@ -58,7 +58,10 @@ class ArtifactVerifierTest(unittest.TestCase):
             verify_artifact.parse_outer(ota_path, parsed, 0x6464, 0x0395, version, None, None, None)
 
     def test_boundary_and_crc_fail_closed(self) -> None:
-        self.assertEqual(verify_artifact.staging_erase_end(0x68000), 0xD8000)
+        most = 0x46000 - 62
+        self.assertEqual(verify_artifact.DEFAULT_RAW_MAX_SIZE, most)
+        self.assertEqual(verify_artifact.staging_erase_end(most), 0xB6000)
+        self.assertEqual(verify_artifact.staging_erase_end(most + 1), 0xB7000)
         raw = bytearray(make_raw(0x110D3003, "v1.13s3.3"))
         raw[-1] ^= 1
         with tempfile.TemporaryDirectory(prefix="moes-artifact-hosttest-") as temporary:
@@ -69,6 +72,22 @@ class ArtifactVerifierTest(unittest.TestCase):
                     raw_path, verify_artifact.DEFAULT_RAW_MAX_SIZE,
                     verify_artifact.DEFAULT_STAGING_BASE, verify_artifact.DEFAULT_STAGING_LIMIT,
                 )
+
+    def test_an_image_that_would_reach_the_stored_shows(self) -> None:
+        # the store's own start, so that the two cannot drift apart
+        header = (REPO_ROOT / "light" / "moes_shows.h").read_text()
+        self.assertIn("#define MOES_SHOWS_START   0x%Xu" % verify_artifact.DEFAULT_STAGING_LIMIT, header)
+        with tempfile.TemporaryDirectory(prefix="moes-artifact-hosttest-") as temporary:
+            raw_path = Path(temporary) / "firmware.bin"
+            for size, fits in ((verify_artifact.DEFAULT_RAW_MAX_SIZE, True), (verify_artifact.DEFAULT_RAW_MAX_SIZE + 1, False)):
+                raw_path.write_bytes(make_raw(0x11323003, "v1.50s3.3", size))
+                arguments = (raw_path, verify_artifact.DEFAULT_RAW_MAX_SIZE, verify_artifact.DEFAULT_STAGING_BASE,
+                             verify_artifact.DEFAULT_STAGING_LIMIT)
+                if fits:
+                    self.assertEqual(len(verify_artifact.parse_raw(*arguments).data), size)
+                else:
+                    with self.assertRaises(verify_artifact.VerifyError):
+                        verify_artifact.parse_raw(*arguments)
 
 
 if __name__ == "__main__":

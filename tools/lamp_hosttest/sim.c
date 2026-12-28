@@ -56,7 +56,8 @@ typedef struct {
 } sim_sent_t;
 
 typedef struct {
-	u8  onOff, level, colorMode, hue, sat, effect, cueRun, cueCount;
+	u8  onOff, level, colorMode, hue, sat, effect, cueRun;
+	u16 cueCount;
 	u16 mireds, x, y, enhancedHue;
 	u16 remainLevel, onTime;
 	u8  timers, blinking, holds, spare;
@@ -74,6 +75,7 @@ EXPORT int sim_lastException;
 EXPORT int sim_exceptionsHarmless; /* count them, but do not let the lamp restart */
 EXPORT int sim_flashFaults;    /* a write that needed a 1 where the flash held a 0 */
 EXPORT int sim_flashForbidden; /* an erase or write outside app, staging, settings */
+EXPORT int sim_flashStuck;     /* an address where one bit no longer comes back to 1 */
 EXPORT int sim_erases;
 EXPORT int sim_writes;         /* bytes */
 EXPORT long sim_flashBudget = -1; /* flash operations until the power goes; -1 = never */
@@ -177,6 +179,7 @@ void flash_erase(u32 addr)
 	flashCheck(addr, 0x1000);
 	flashSpend();
 	memset(sim_flash + addr, 0xFF, 0x1000);
+	if(sim_flashStuck && ((sim_flashStuck & ~0xFFF) == (int)addr)){ sim_flash[sim_flashStuck] &= (u8)~0x10; }
 	sim_erases++;
 }
 
@@ -966,6 +969,9 @@ EXPORT int sim_timerTake(void)
 }
 
 EXPORT int sim_fxIndex(void){ return g_moesFx.index; }
+
+/* A setting as another build left it. */
+EXPORT int sim_nvWrite(u8 module, u8 item, u16 len, u8 *data){ return nv_flashWriteNew(1, module, item, len, data); }
 
 extern void moes_resetSkipNextBoot(void);
 EXPORT void sim_skipNextBoot(void){ moes_resetSkipNextBoot(); }

@@ -18,7 +18,7 @@ KEEP, KEEP16 = 0xFF, 0xFFFF
 TOP = 0.9961                 # level 254 of 255
 (EFFECT, SPEED, PHASE, HUE, SAT, INDEX, SPREAD, SHOWLEVEL, FADE, DELAY, DURATION, TAKEOVER, DENSITY, CUE_LOAD, CUE_RUN,
  CUE_COUNT, CUE_SAVE, CUE_RECALL, CUE_SLOTS, OVERLAY, DIMMER, SEED, CUE_CRC, SLOT_CRCS, POSITION, COLOUR_FADE, STYLE,
- ERROR) = range(0x6E, 0x8A)
+ ERROR, CUE_LOAD16, CUE_ERASE) = range(0x6E, 0x8C)
 KEEP_COLOUR, BRIGHT = 1, 2
 (NONE, MALFORMED, UNKNOWN, VALUE, CUE, INCOMPLETE, SLOT_EMPTY, FLASH, BUSY) = range(9)
 
@@ -39,7 +39,21 @@ def strobe(ms, speed=0, level=0):
     return val(OVERLAY, level << 24 | speed << 16 | ms)
 
 
+def restart(t):
+    """The clock starts again at t: what follows counts from there."""
+    return t.to_bytes(2, "big") + bytes([0xFC, 0]) + bytes(5)
+
+
+def go_on(t, slot):
+    """The show goes on with another stored list."""
+    return t.to_bytes(2, "big") + bytes([0xFC, 1, 0, 0, 0, slot, 0])
+
+
 def upload(lamp, steps, group=0):
+    if len(steps) > 255:
+        for i in range(0, len(steps), 7):
+            lamp.tuya((CUE_LOAD16, 0, i.to_bytes(2, "big") + b"".join(steps[i:i + 7])), group=group)
+        return
     for i in range(0, len(steps), 6):
         lamp.tuya((CUE_LOAD, 0, bytes([i]) + b"".join(steps[i:i + 6])), group=group)
 
@@ -634,7 +648,7 @@ class Lists(Case):
                 now = ask(lamp)
                 crcs = [zlib.crc32(b"".join(s)) for s in shows]
                 self.assertEqual(now[CUE_SLOTS], 15)
-                self.assertEqual(now[SLOT_CRCS], b"".join(c.to_bytes(4, "big") for c in crcs))
+                self.assertEqual(now[SLOT_CRCS], b"".join(c.to_bytes(4, "big") for c in crcs) + bytes(4 * 12))
                 self.assertEqual(now[CUE_CRC], crcs[0 if again else 3])
                 for slot in range(4):
                     self.assertEqual(lamp.tuya(val(CUE_RECALL, slot)), 0)
@@ -675,7 +689,7 @@ class Lists(Case):
                 self.assertEqual(ask(lamp)[CUE_CRC], 0 if lost < 3 else zlib.crc32(b"".join(new[:18])), "%s, part %d lost" % (name, lost))
                 if lost < 3:
                     self.assertNotEqual(lamp.tuya(enum(CUE_RUN, 1)), 0)
-                    self.assertEqual(ask(lamp)[ERROR], bytes([INCOMPLETE, 0, 6 * lost]))
+                    self.assertEqual(ask(lamp)[ERROR], bytes([INCOMPLETE, 0, 6 * lost, 0]))
                     self.assertNotEqual(lamp.tuya(val(CUE_SAVE, 0)), 0)
                     self.assertEqual(ask(lamp)[SLOT_CRCS][:4], b"\0" * 4 if name == "nothing" else zlib.crc32(b"".join(old)).to_bytes(4, "big"))
 
@@ -874,19 +888,19 @@ class Answers(Case):
     def test_every_reason(self):
         lamp = ready()
         INVALID = 0x87
-        self.assertEqual(self.refused(lamp, val(SPEED, 101)), (INVALID, (VALUE, SPEED, 0)))
-        self.assertEqual(self.refused(lamp, val(0x6D, 1)), (INVALID, (UNKNOWN, 0x6D, 0)))
-        self.assertEqual(self.refused(lamp, (SPEED, 2, b"")), (0x80, (MALFORMED, SPEED, 0)))
-        self.assertEqual(self.refused(lamp, enum(CUE_RUN, 1)), (INVALID, (INCOMPLETE, 0, 0)))
-        self.assertEqual(self.refused(lamp, val(CUE_RECALL, 3)), (INVALID, (SLOT_EMPTY, 0, 3)))
-        self.assertEqual(self.refused(lamp, (CUE_LOAD, 0, b"\x07" + step(0) + step(0, 99))), (INVALID, (CUE, CUE_LOAD, 8)))
+        self.assertEqual(self.refused(lamp, val(SPEED, 101)), (INVALID, (VALUE, SPEED, 0, 0)))
+        self.assertEqual(self.refused(lamp, val(0x6D, 1)), (INVALID, (UNKNOWN, 0x6D, 0, 0)))
+        self.assertEqual(self.refused(lamp, (SPEED, 2, b"")), (0x80, (MALFORMED, SPEED, 0, 0)))
+        self.assertEqual(self.refused(lamp, enum(CUE_RUN, 1)), (INVALID, (INCOMPLETE, 0, 0, 0)))
+        self.assertEqual(self.refused(lamp, val(CUE_RECALL, 3)), (INVALID, (SLOT_EMPTY, 0, 3, 0)))
+        self.assertEqual(self.refused(lamp, (CUE_LOAD, 0, b"\x07" + step(0) + step(0, 99))), (INVALID, (CUE, CUE_LOAD, 8, 0)))
         show = [step(100 * i, SOLID) for i in range(20)]
         lamp.tuya((CUE_LOAD, 0, b"\0" + b"".join(show[:6])))
         lamp.tuya((CUE_LOAD, 0, b"\x0c" + b"".join(show[12:18])))      # 6 to 11 got lost
-        self.assertEqual(self.refused(lamp, enum(CUE_RUN, 1)), (INVALID, (INCOMPLETE, 0, 6)))
-        self.assertEqual(self.refused(lamp, val(CUE_SAVE, 0)), (INVALID, (INCOMPLETE, 0, 6)))
+        self.assertEqual(self.refused(lamp, enum(CUE_RUN, 1)), (INVALID, (INCOMPLETE, 0, 6, 0)))
+        self.assertEqual(self.refused(lamp, val(CUE_SAVE, 0)), (INVALID, (INCOMPLETE, 0, 6, 0)))
         self.assertEqual(ask(lamp)[CUE_CRC], 0, "no checksum of a list with a hole")
-        self.assertEqual(self.refused(lamp, val(SPEED, 50)), (0, (NONE, 0, 0)), "and all is well again")
+        self.assertEqual(self.refused(lamp, val(SPEED, 50)), (0, (NONE, 0, 0, 0)), "and all is well again")
         since = lamp.now
         lamp.tuya(val(SPEED, 51))
         lamp.run(1100)
@@ -924,7 +938,7 @@ class Answers(Case):
             lamp.command(TUYA, 3, group=9)
             self.assertEqual(reports(lamp, since), [])
             lamp.run(2100)
-            self.assertEqual(len(reports(lamp, since)), 2)
+            self.assertEqual(len(reports(lamp, since)), 3)
             times.add([ms for ms, c, d in lamp.sent if c == TUYA and d[2] == 2][-1] - since)
         self.assertGreater(len(times), 6)
         self.assertGreater(max(times) - min(times), 500)
@@ -995,6 +1009,7 @@ class Anything(Case):
                     upload(lamp, [rng.choice([step(rng.randrange(3000), rng.choice([KEEP] + list(range(15))), rng.randrange(101), rng.randrange(400),
                                                    rng.randrange(101), rng.randrange(256), rng.randrange(20)),
                                               put(rng.randrange(3000), rng.choice([STYLE, COLOUR_FADE, TAKEOVER, DENSITY]), rng.randrange(2)),
+                                              restart(rng.randrange(3000)), go_on(rng.randrange(3000), rng.randrange(4)),
                                               draw(rng.randrange(3000), 0, 18, 3, 9, rng.randrange(256), rng.randrange(1, 9))])
                                   for _ in range(rng.randrange(1, 65))])
                 elif what == 1:
@@ -1003,7 +1018,7 @@ class Anything(Case):
                     points = []
                     for dp, top in rng.sample([(EFFECT, 14), (SPEED, 100), (PHASE, 359), (HUE, 400), (SAT, 100), (SPREAD, 359), (SHOWLEVEL, 255),
                                                (FADE, 3000), (DELAY, 900), (DURATION, 4000), (TAKEOVER, 1), (DENSITY, 100), (CUE_RUN, 4),
-                                               (CUE_SAVE, 3), (CUE_RECALL, 3), (OVERLAY, 0x64640FFF), (DIMMER, 100), (SEED, 0xFFFFFFFF),
+                                               (CUE_SAVE, 3), (CUE_RECALL, 3), (CUE_ERASE, 3), (OVERLAY, 0x64640FFF), (DIMMER, 100), (SEED, 0xFFFFFFFF),
                                                (POSITION, 5000), (COLOUR_FADE, 2000), (STYLE, 3)], rng.randrange(1, 6)):
                         points.append(val(dp, rng.randint(1 if dp == SPEED else 0, top)))
                     lamp.tuya(*points, group=rng.choice([0, 9]))

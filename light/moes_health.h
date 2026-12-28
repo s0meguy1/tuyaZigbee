@@ -64,6 +64,10 @@ extern u8 g_moesCrystalTrim;
 /* After the settings are readable and moes_rescueBootCheck() has run. */
 void moes_healthInit(void);
 
+/* Several starts in a row, this one's predecessor included, ended in a fault
+ * within a minute. A start that lasts longer ends the row, and so does a power cut. */
+bool moes_healthCrashing(void);
+
 /* On every pass of the main loop. */
 void moes_healthTask(void);
 

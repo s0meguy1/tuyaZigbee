@@ -20,12 +20,15 @@
 /* Build 36: the fixture's light-show index, one byte (0..254, 0xFF none). Set
  * once at commissioning; written only when it changes. */
 #define MOES_NV_ITEM_FX_INDEX          0x74
-/* Build 43: stored light shows. MOES_FX_CUE_SLOTS consecutive items from this
+/* Build 43: stored light shows. Four consecutive items from this
  * base (0x75..0x78), each a fixed 289-byte record: count u8 + 32 wire entries.
  * Fixed length so a read can require the exact size (see the note below).
  * Build 45: a list of more than 32 entries is a record of 577 bytes, with room
- * for 64. Four of those, 2340 bytes, still fit the 3584 of a sector. */
+ * for 64. Four of those, 2340 bytes, still fit the 3584 of a sector.
+ * Build 50 keeps its shows in a place of their own (moes_shows.h). It moves what
+ * it finds here over there and removes the items; the ids stay taken. */
 #define MOES_NV_ITEM_FX_CUE_SLOT0      0x75
+#define MOES_FX_CUE_SLOTS_48           4u
 /* Build 45. How long a plain On, Off or Toggle fades, two bytes, deciseconds.
  * Written only when somebody sets it. */
 #define MOES_NV_ITEM_ONOFF_FADE        0x79

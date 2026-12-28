@@ -55,11 +55,12 @@ static void fenum(unsigned char dp, unsigned char v)   /* sendDataPointEnum: 1 b
 }
 
 /* --- cue-load capture --- */
-static unsigned char cueStart, cueN, cueCalls;
+static unsigned short cueStart;
+static unsigned char cueN, cueCalls;
 static unsigned char cueBytes[MOES_FX_CUE_MAX * MOES_FX_CUE_WIRE_LEN];
 static int cueAccept = 1;
 
-static int cueFn(void *ctx, unsigned char start, const unsigned char *entries, unsigned char n)
+static int cueFn(void *ctx, unsigned short start, const unsigned char *entries, unsigned char n)
 {
 	(void)ctx;
 	cueCalls++;
@@ -213,12 +214,9 @@ int main(void)
 		st = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("load + run is OK with cue_run present", st == MOES_FXW_OK && (f.present & MOES_FXF_CUE_RUN) && f.cueRun == 1);
 
-		raw[0] = 61;   /* 61 + 3 = 64 */
+		raw[0] = 255;
 		fstart(30); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
-		check("a load up to the last of 64 entries is accepted", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_EMPTY);
-		raw[0] = 62;   /* 62 + 3 > 64 */
-		fstart(30); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw);
-		check("a load past the 64-entry table is INVALID", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
+		check("a one-byte start goes up to 255", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_EMPTY && cueStart == 255);
 		raw[0] = 0;
 		fstart(31); fdp(MOES_DP_CUE_LOAD, MOES_DPT_RAW, raw, sizeof raw - 1);
 		check("a load that is not whole entries is INVALID", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID);
@@ -242,19 +240,18 @@ int main(void)
 	printf("=== report encodes every field and decodes with the same table ===\n");
 	{
 		unsigned char buf[MOES_FX_REPORT_MAX_LEN];
-		moes_fxReport_t st0 = { 12, 80, 90, MOES_FX_HUE_FOLLOW, 100, 7, 19, 254, 1, 5000, 35, 2, 12, 0 };
+		moes_fxReport_t st0 = { 12, 80, 90, MOES_FX_HUE_FOLLOW, 100, 7, 19, 254, 1, 5000, 35, 2, 900 };
 		moes_fxFrame_t back;
 		unsigned int n = moes_fxWireReportBuild(buf, sizeof buf, 0x1234, &st0);
+		const unsigned int only = 4u + 2u;   /* cue_count, the one datapoint in it that nobody may write */
 
 		printf("  full report = %u bytes\n", n);
 		check("report builds", n > 0);
 		check("report fits an unfragmented unicast (<= 80 bytes of ZCL payload)", n <= 80);
 		check("seq is first, big-endian", buf[0] == 0x12 && buf[1] == 0x34);
-		/* Everything but the two report-only datapoints (cue_count, and from
-		 * build 43 cue_slots) is a datapoint the parser knows, so the report must
-		 * parse back through the same code path with the same values. Strip the
-		 * two trailing report-only datapoints (5 bytes each) for that round trip. */
-		st = moes_fxWireParse(buf, n - 10, EF_MAX, &back, cueFn, NULL, &err);
+		/* Everything but the last one is a datapoint the parser knows, so the
+		 * report must parse back through the same code path with the same values. */
+		st = moes_fxWireParse(buf, n - only, EF_MAX, &back, cueFn, NULL, &err);
 		check("report parses back", st == MOES_FXW_OK);
 		check("effect round-trips", back.effect == 12);
 		check("speed round-trips", back.speed == 80);
@@ -267,21 +264,17 @@ int main(void)
 		check("duration round-trips", back.duration == 5000);
 		check("density round-trips", back.density == 35);
 		check("cue_run round-trips", back.cueRun == 2);
-		check("cue_count is the second-last datapoint", buf[n - 10] == MOES_DP_CUE_COUNT && buf[n - 6] == 12);
-		check("cue_slots is the last datapoint (build 43)", buf[n - 5] == MOES_DP_CUE_SLOTS && buf[n - 4] == MOES_DPT_BITMAP);
+		check("cue_count is the last datapoint, two bytes since build 50",
+			  buf[n - 6] == MOES_DP_CUE_COUNT && buf[n - 4] == 0 && buf[n - 3] == 2 && ((buf[n - 2] << 8) | buf[n - 1]) == 900);
 		check("too small a buffer yields 0, never a truncated report", moes_fxWireReportBuild(buf, 40, 0, &st0) == 0);
 		st0.hue = 220;
 		n = moes_fxWireReportBuild(buf, sizeof buf, 1, &st0);
-		st = moes_fxWireParse(buf, n - 10, EF_MAX, &back, cueFn, NULL, &err);
+		st = moes_fxWireParse(buf, n - only, EF_MAX, &back, cueFn, NULL, &err);
 		check("explicit hue round-trips", st == MOES_FXW_OK && back.hue == 220);
 	}
 
-	printf("=== build 43: stored shows - save/recall datapoints and the slot bitmap ===\n");
+	printf("=== build 43: stored shows - save/recall datapoints ===\n");
 	{
-		unsigned char rep[128];
-		unsigned int rlen, i, seen = 0;
-		moes_fxReport_t st;
-
 		fstart(40); fvalue(MOES_DP_CUE_SAVE, 2);
 		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("cue_save 2 parses OK", pst == MOES_FXW_OK && f.present == MOES_FXF_CUE_SAVE && f.cueSave == 2);
@@ -291,39 +284,23 @@ int main(void)
 		check("recall + run in one frame parses OK", pst == MOES_FXW_OK && f.present == (MOES_FXF_CUE_RECALL | MOES_FXF_CUE_RUN) && f.cueRecall == 1 && f.cueRun == 1);
 		check("recall + run fits one group frame", flen <= 76);
 
-		fstart(42); fvalue(MOES_DP_CUE_SAVE, 4);
+		fstart(42); fvalue(MOES_DP_CUE_SAVE, 16);
 		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
-		check("slot 4 is INVALID (four slots, 0..3)", pst == MOES_FXW_INVALID);
+		check("slot 16 is INVALID (sixteen slots, 0..15)", pst == MOES_FXW_INVALID);
 
 		fstart(43); fvalue(MOES_DP_CUE_SAVE, 0); fvalue(MOES_DP_CUE_RECALL, 1);
 		pst = moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err);
 		check("save and recall together are INVALID", pst == MOES_FXW_INVALID);
-
-		memset(&st, 0, sizeof st);
-		st.hue = MOES_FX_HUE_FOLLOW; st.cueSlots = 0x05;
-		rlen = moes_fxWireReportBuild(rep, sizeof rep, 1, &st);
-		check("report builds", rlen > 0);
-		for(i = 2u; i + 4 <= rlen; ){   /* 2 = seq header */
-			unsigned int n = ((unsigned int)rep[i + 2] << 8) | rep[i + 3];
-			if(rep[i] == MOES_DP_CUE_SLOTS){
-				seen = 1;
-				check("cue_slots reports as a 1-byte bitmap", rep[i + 1] == MOES_DPT_BITMAP && n == 1 && rep[i + 4] == 0x05);
-			}
-			i += 4 + n;
-		}
-		check("report carries cue_slots", seen);
-		check("report still fits its declared maximum", rlen <= MOES_FX_REPORT_MAX_LEN);
-		printf("  report is %u bytes of %u\n", rlen, (unsigned)MOES_FX_REPORT_MAX_LEN);
 	}
 
 	printf("=== build 45: new datapoints, their limits, and why a frame was refused ===\n");
 	{
 		static const struct { unsigned char dp; unsigned int ok, bad; } limit[] = {
-			{ MOES_DP_DIMMER, 100, 101 }, { MOES_DP_POSITION, 65535, 65536 }, { MOES_DP_COLOUR_FADE, 65535, 65536 },
+			{ MOES_DP_DIMMER, 100, 101 }, { MOES_DP_POSITION, 86400000, 86400001 }, { MOES_DP_CUE_ERASE, 15, 16 }, { MOES_DP_COLOUR_FADE, 65535, 65536 },
 			{ MOES_DP_STYLE, 3, 4 }, { MOES_DP_CUE_RUN, 4, 5 }, { MOES_DP_STROBE, 0xFE640FA0u, 0xFE650FA0u },
 			{ MOES_DP_STROBE, 0, 0xFF320FA0u }, { MOES_DP_SPEED, 1, 0 }, { MOES_DP_SPREAD, 359, 360 },
 		};
-		static const unsigned char reportOnly[] = { MOES_DP_CUE_COUNT, MOES_DP_CUE_SLOTS, MOES_DP_CUE_CRC, MOES_DP_SLOT_CRCS, MOES_DP_ERROR, 0x6D, 0x8A };
+		static const unsigned char reportOnly[] = { MOES_DP_CUE_COUNT, MOES_DP_CUE_SLOTS, MOES_DP_CUE_CRC, MOES_DP_SLOT_CRCS, MOES_DP_ERROR, 0x6D, 0x8C };
 		unsigned int i;
 
 		for(i = 0; i < sizeof limit / sizeof limit[0]; i++){
@@ -407,17 +384,92 @@ int main(void)
 		check("and the error names it", err.reason == MOES_FXE_CUE && err.dp == MOES_DP_CUE_LOAD && err.detail == 11);
 	}
 
-	printf("=== build 45: checksum and the second report ===\n");
+	printf("=== build 50: long lists, erasing, and the clock ===\n");
 	{
-		moes_fxReport2_t r = { 0x01020304u, { 0x11121314u, 0, 0x31323334u, 0x41424344u }, 20, 3, 1500, { MOES_FXE_INCOMPLETE, 0, 17 } };
+		unsigned char raw[2 + 7 * MOES_FX_CUE_WIRE_LEN], w[MOES_FX_CUE_WIRE_LEN];
+		unsigned char slot = 99;
+		unsigned int i;
+		static const struct { unsigned char w[MOES_FX_CUE_WIRE_LEN]; int ok, next; } clock[] = {
+			{ { 0xFF, 0xFF, 0xFC, 0, 0, 0, 0, 0, 0 }, 1, 0 }, { { 0, 0, 0xFC, 1, 0, 0, 0, 0, 0 }, 1, 1 }, { { 0, 0, 0xFC, 1, 0, 0, 0, 15, 0 }, 1, 1 },
+			{ { 0, 0, 0xFC, 1, 0, 0, 0, 16, 0 }, 0, 1 }, { { 0, 0, 0xFC, 1, 1, 0, 0, 1, 0 }, 0, 1 }, { { 0, 0, 0xFC, 0, 0, 0, 0, 1, 0 }, 0, 0 },
+			{ { 0, 0, 0xFC, 2, 0, 0, 0, 0, 0 }, 0, 0 }, { { 0, 0, 0xFC, 0, 0, 0, 0, 0, 1 }, 0, 0 }, { { 0, 0, 0xFB, 0, 0, 0, 0, 0, 0 }, 0, 0 },
+		};
+
+		memset(raw, 0, sizeof raw);
+		raw[0] = 893 >> 8; raw[1] = 893 & 255;
+		fstart(70); fdp(MOES_DP_CUE_LOAD16, MOES_DPT_RAW, raw, sizeof raw);
+		printf("  seven entries with a two-byte start = %u bytes on the wire\n", flen);
+		check("seven entries stay under the group-broadcast payload", flen <= 76);
+		check("up to entry 899", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_EMPTY && cueStart == 893 && cueN == 7);
+		cueCalls = 0;
+		raw[1]++;
+		fstart(71); fdp(MOES_DP_CUE_LOAD16, MOES_DPT_RAW, raw, sizeof raw);
+		check("and no further", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID && cueCalls == 0 && err.dp == MOES_DP_CUE_LOAD16);
+		raw[0] = raw[1] = 0xFF;
+		fstart(72); fdp(MOES_DP_CUE_LOAD16, MOES_DPT_RAW, raw, sizeof raw);
+		check("nor round the end of the count", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID && cueCalls == 0);
+		raw[0] = raw[1] = 0;
+		for(i = 0; i < 1 + MOES_FX_CUE_WIRE_LEN; i++){
+			fstart(73); fdp(MOES_DP_CUE_LOAD16, MOES_DPT_RAW, raw, i);
+			if(moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_EMPTY || cueCalls){ check("no part of an entry", 0); }
+		}
+		raw[0] = 700 >> 8; raw[1] = 700 & 255;
+		cueEntry(raw + 2 + 9, 0, 99, 1, 0, 0, 0, 0);
+		fstart(74); fdp(MOES_DP_CUE_LOAD16, MOES_DPT_RAW, raw, sizeof raw);
+		check("a bad entry is named with all of its number", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_INVALID &&
+			  err.reason == MOES_FXE_CUE && err.dp == MOES_DP_CUE_LOAD16 && err.detail == 701);
+
+		fstart(75); fvalue(MOES_DP_CUE_ERASE, 7);
+		check("an erase", moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_OK && f.present == MOES_FXF_CUE_ERASE && f.cueErase == 7);
+		for(i = 1; i < 8; i++){
+			fstart(76);
+			if(i & 1){ fvalue(MOES_DP_CUE_ERASE, 1); }
+			if(i & 2){ fvalue(MOES_DP_CUE_SAVE, 1); }
+			if(i & 4){ fvalue(MOES_DP_CUE_RECALL, 1); }
+			check("one of save, recall and erase, never two",
+				  (moes_fxWireParse(frame, flen, EF_MAX, &f, cueFn, NULL, &err) == MOES_FXW_OK) == (i == 1 || i == 2 || i == 4));
+		}
+
+		for(i = 0; i < sizeof clock / sizeof clock[0]; i++){
+			slot = 99;
+			if((moes_fxCueValid(clock[i].w, EF_MAX) != 0) != clock[i].ok || (moes_fxCueNext(clock[i].w, &slot) != 0) != clock[i].next ||
+			   (clock[i].next && slot != clock[i].w[7])){
+				printf("  clock entry %u\n", i);
+				check("the clock entries", 0);
+			}
+		}
+		{
+			unsigned char list[4 * MOES_FX_CUE_WIRE_LEN];
+			cueEntry(list, 0, 14, 50, 0, 100, 254, 0);
+			memcpy(list + 9, clock[0].w, 9);                      /* 65535: zero */
+			memcpy(list + 18, clock[0].w, 9);                     /* and once more */
+			cueEntry(list + 27, 1000, 0, 0, 0xFFFF, 0xFF, 0xFF, 0);
+			check("the length counts every start of the clock", moes_fxCueLength(list, 4) == 2 * 65535 + 1000);
+			check("a list that ends with one", moes_fxCueLength(list, 3) == 2 * 65535);
+			check("an ordinary one", moes_fxCueLength(list, 1) == 0 && moes_fxCueLength(list + 27, 1) == 1000 && moes_fxCueLength(list, 0) == 0);
+			memcpy(list + 18, clock[1].w, 9);
+			check("one that goes on has none", moes_fxCueLength(list, 4) == 0 && moes_fxCueLength(list, 3) == 0);
+		}
+		cueEntry(w, 5, 14, 50, 0, 100, 254, 0);
+		check("an ordinary entry goes on nowhere", !moes_fxCueNext(w, &slot));
+	}
+
+	printf("=== build 45: checksum and the second report; build 50: the third ===\n");
+	{
+		moes_fxReport2_t r = { 0x01020304u, 0x8005u, 1500, 20, 3, { MOES_FXE_INCOMPLETE, 0, 700 } };
+		static const unsigned int crcs[MOES_FX_CUE_SLOTS] = { 0x11121314u, 0, 0x31323334u, [15] = 0xF1F2F3F4u };
 		static const unsigned char want[] = {
 			0x12, 0x34,
 			MOES_DP_CUE_CRC, 2, 0, 4, 1, 2, 3, 4,
 			MOES_DP_DIMMER, 2, 0, 1, 20,
 			MOES_DP_COLOUR_FADE, 2, 0, 2, 0x05, 0xDC,
 			MOES_DP_STYLE, 5, 0, 1, 3,
-			MOES_DP_ERROR, 0, 0, 3, MOES_FXE_INCOMPLETE, 0, 17,
-			MOES_DP_SLOT_CRCS, 0, 0, 16, 0x11, 0x12, 0x13, 0x14, 0, 0, 0, 0, 0x31, 0x32, 0x33, 0x34, 0x41, 0x42, 0x43, 0x44,
+			MOES_DP_ERROR, 0, 0, 4, MOES_FXE_INCOMPLETE, 0, 700 & 255, 700 >> 8,
+			MOES_DP_CUE_SLOTS, 5, 0, 2, 0x80, 0x05,
+		};
+		static const unsigned char want3[2 + 4 + 64] = {
+			0x12, 0x35,
+			MOES_DP_SLOT_CRCS, 0, 0, 64, 0x11, 0x12, 0x13, 0x14, 0, 0, 0, 0, 0x31, 0x32, 0x33, 0x34, [66] = 0xF1, 0xF2, 0xF3, 0xF4,
 		};
 		unsigned char buf[MOES_FX_REPORT_MAX_LEN];
 
@@ -427,6 +479,10 @@ int main(void)
 			  moes_fxWireReport2Build(buf, sizeof buf, 0x1234, &r) == sizeof want && !memcmp(buf, want, sizeof want));
 		check("it needs its whole length", moes_fxWireReport2Build(buf, sizeof want - 1, 0, &r) == 0 &&
 			  moes_fxWireReport2Build(buf, sizeof want, 0, &r) == sizeof want);
+		check("the third report, byte for byte",
+			  moes_fxWireReport3Build(buf, sizeof buf, 0x1235, crcs) == sizeof want3 && !memcmp(buf, want3, sizeof want3));
+		check("it needs its whole length too", moes_fxWireReport3Build(buf, sizeof want3 - 1, 0, crcs) == 0 &&
+			  moes_fxWireReport3Build(buf, sizeof want3, 0, crcs) == sizeof want3);
 	}
 
 	if(failures){

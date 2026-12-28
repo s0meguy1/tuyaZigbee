@@ -26,6 +26,7 @@
 #define HEALTH_SAVE_S           1	/* after the start */
 #define HEALTH_SAVE_LATER_S     60	/* in a row of faults: a start that gets this far, or ... */
 #define HEALTH_UNSAVED_MAX      32	/* ... every 32nd */
+#define HEALTH_CRASHES          4	/* so many starts in a row that ended in a fault: do without what can wait */
 #define HEALTH_ANNOUNCE_S       3	/* after it is on the network; + up to 127 if the power came back, for the whole house */
 #define HEALTH_ANNOUNCES        2	/* so often ... */
 #define HEALTH_ANNOUNCE_AGAIN_S 20	/* ... this far apart: by then every neighbour has reported to it once */
@@ -110,6 +111,11 @@ void moes_healthInit(void)
 	s_saveAt = (fault && moes_rescuePrevYoung() && (unsaved + 1 < HEALTH_UNSAVED_MAX)) ? HEALTH_SAVE_LATER_S
 																					   : HEALTH_SAVE_S;
 	s_tick = clock_time();
+}
+
+bool moes_healthCrashing(void)
+{
+	return moes_bootMarkIsFault(g_moesBootMarkPrev) && (moes_bootMarkUnsaved() >= HEALTH_CRASHES);
 }
 
 static void health_save(void)

@@ -12,7 +12,7 @@ SDK ?= $(firstword $(wildcard $(addsuffix /tl_zigbee_sdk,$(ROOT)/.. $(ROOT) $(RO
 BUILD ?= build
 CC := gcc
 PYTHON ?= python3
-APP_BUILD ?= 48
+APP_BUILD ?= 50
 
 DEFS := -DBUILD_TS0505B=1 -DEND_DEVICE=1 -DMCU_CORE_8258=1 -DMCU_STARTUP_8258=1 -DMIMIC_HEIMAN=0 \
 	-DMOES_APP_BUILD_OVERRIDE=$(APP_BUILD) -DMOES_BENCH_SELFTEST=0 -DMOES_NV_BASE_ADDRESS=0xD8000 \
@@ -29,7 +29,7 @@ APP := $(addprefix $(ROOT)/light/,tuyaLight.c tuyaLightCtrl.c tuyaLightEpCfg.c z
 	light_effects.c moes_fxwire.c moes_fxrate.c moes_dim.c moes_color.c moes_flashcfg.c moes_nvheal.c \
 	moes_rescue.c moes_eui.c moes_bootmark.c moes_liveness.c \
 	moes_otaScheme.c $(APP_MORE)) \
-	$(wildcard $(ROOT)/light/moes_health.c $(ROOT)/light/moes_hub.c) $(ROOT)/common/factory_reset.c
+	$(wildcard $(addprefix $(ROOT)/light/,moes_health.c moes_hub.c moes_shows.c)) $(ROOT)/common/factory_reset.c
 GEN := basic basic_attr identify identify_attr group group_attr scene scene_attr onoff onoff_attr level level_attr
 VENDOR := $(addprefix $(SDK)/,proj/drivers/drv_nv.c proj/os/ev_timer.c proj/common/utility.c \
 	zigbee/af/zb_af.c zigbee/aps/aps_group.c zigbee/zcl/zcl.c zigbee/zcl/zcl_nv.c zigbee/zcl/zcl_reporting.c \

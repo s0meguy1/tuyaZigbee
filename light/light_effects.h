@@ -57,6 +57,14 @@
  *   * Under takeover "hold" a lamp switched OFF stays dark until it is switched
  *     on. Before, the next cue that started an effect lit it again.
  *
+ * BUILD 50, room for bigger shows:
+ *
+ *   * 900 cues in a list instead of 64, and sixteen stored lists instead of four,
+ *     in a part of the flash that nothing used (moes_shows.h).
+ *   * No end at 65.5 seconds: a cue can start the list's clock anew.
+ *   * A list can go on to another stored one by itself. All lamps of a room do so
+ *     in the same tick, with no message from the hub.
+ *
  * @date    2026
  *******************************************************************************************************/
 
@@ -115,7 +123,7 @@ typedef struct {
 	u8  density;     /* 0 = from speed, else 1..100 percent of burst slots */
 	u16 duration;    /* ms an effect runs before stopping itself, 0 = forever */
 	u8  cueRun;      /* 0 idle, 1 running once, 2 looping */
-	u8  cueCount;    /* entries loaded (contiguous from 0) */
+	u16 cueCount;    /* entries loaded (contiguous from 0) */
 	/* Build 45. These go back to their defaults when a show ends, so that none
 	 * can spoil a later show that does not know them. */
 	u8  dimmer;      /* 0..100 percent of the light, 100 default */
@@ -132,6 +140,10 @@ void lightFx_init(void);
 
 /* After stack_init() (nv_init() lives inside it): restore the fixture index. */
 void lightFx_nvLoad(void);
+
+/* After that, and once the light is on: it may take a moment. Finds the stored
+ * shows and loads the one in slot 0. */
+void lightFx_showsLoad(void);
 
 /* Hand the output back to the ZCL state. A running cue list carries on unless
  * abortSequence is set. */
@@ -157,22 +169,28 @@ void lightFx_zclOnOff(u8 onOff);
 
 /* Apply a parsed datapoint frame now (delay is the caller's business). Returns
  * MOES_FXE_NONE, or why it was refused, with the detail in *detail. */
-u8 lightFx_applyFrame(const moes_fxFrame_t *f, u8 *detail);
+u8 lightFx_applyFrame(const moes_fxFrame_t *f, u16 *detail);
 
 /* Cue list. Checked entries arrive in wire form (moes_fxwire.h), n at a time
  * from `start`; start 0 begins a new list, and so does any other part once the
  * list has been run, saved or recalled. A list runs only once every entry from 0
  * to the highest loaded has arrived. */
-bool lightFx_cueLoad(u8 start, const u8 *wire, u8 n);
+bool lightFx_cueLoad(u16 start, const u8 *wire, u8 n);
 
 /* Fill the reports with the current state. The second one leaves the error to
  * the caller. */
 void lightFx_report(moes_fxReport_t *out);
 void lightFx_report2(moes_fxReport2_t *out);
 
+/* The checksums of the stored shows, MOES_FX_CUE_SLOTS of them, 0 = empty. */
+const u32 *lightFx_slotCrcs(void);
+
 /* Implemented by zcl_tuyaMfg.c. The engine changed state on its own (a
  * duration ran out, a cue list finished) - report it if anyone is listening. */
 void tuyaFx_stateChanged(void);
+
+/* Also there: a show could not go on, MOES_FXE_* and its detail. */
+void tuyaFx_failed(u8 reason, u16 detail);
 
 #if defined(__cplusplus)
 }

@@ -38,8 +38,8 @@ class Sent(ctypes.Structure):
 class State(ctypes.Structure):
     _pack_ = 1
     _fields_ = [(n, ctypes.c_uint8) for n in
-                ("onOff", "level", "colorMode", "hue", "sat", "effect", "cueRun", "cueCount")] + \
-               [(n, ctypes.c_uint16) for n in ("mireds", "x", "y", "enhancedHue", "remainLevel", "onTime")] + \
+                ("onOff", "level", "colorMode", "hue", "sat", "effect", "cueRun")] + \
+               [(n, ctypes.c_uint16) for n in ("cueCount", "mireds", "x", "y", "enhancedHue", "remainLevel", "onTime")] + \
                [(n, ctypes.c_uint8) for n in ("timers", "blinking", "holds", "spare")]
 
     def __repr__(self):

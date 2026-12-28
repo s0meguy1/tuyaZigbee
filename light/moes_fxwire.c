@@ -54,10 +54,11 @@ static unsigned char moes_fxWireValue(moes_fxFrame_t *f, unsigned char dp, unsig
 	case MOES_DP_CUE_RUN:     bit = MOES_FXF_CUE_RUN;     max = 4u;                      break;
 	case MOES_DP_CUE_SAVE:    bit = MOES_FXF_CUE_SAVE;    max = MOES_FX_CUE_SLOTS - 1u;  break;
 	case MOES_DP_CUE_RECALL:  bit = MOES_FXF_CUE_RECALL;  max = MOES_FX_CUE_SLOTS - 1u;  break;
+	case MOES_DP_CUE_ERASE:   bit = MOES_FXF_CUE_ERASE;   max = MOES_FX_CUE_SLOTS - 1u;  break;
 	case MOES_DP_STROBE:      bit = MOES_FXF_STROBE;      max = 0xFFFFFFFFu;             break;
 	case MOES_DP_DIMMER:      bit = MOES_FXF_DIMMER;      max = 100u;                    break;
 	case MOES_DP_SEED:        bit = MOES_FXF_SEED;        max = 0xFFFFFFFFu;             break;
-	case MOES_DP_POSITION:    bit = MOES_FXF_POSITION;                                   break;
+	case MOES_DP_POSITION:    bit = MOES_FXF_POSITION;    max = MOES_FX_POSITION_MAX;    break;
 	case MOES_DP_COLOUR_FADE: bit = MOES_FXF_COLOUR_FADE;                                break;
 	case MOES_DP_STYLE:       bit = MOES_FXF_STYLE;       max = MOES_FX_STYLE_ALL;       break;
 	default:
@@ -84,6 +85,7 @@ static unsigned char moes_fxWireValue(moes_fxFrame_t *f, unsigned char dp, unsig
 	case MOES_DP_CUE_RUN:     f->cueRun = (unsigned char)v;       break;
 	case MOES_DP_CUE_SAVE:    f->cueSave = (unsigned char)v;      break;
 	case MOES_DP_CUE_RECALL:  f->cueRecall = (unsigned char)v;    break;
+	case MOES_DP_CUE_ERASE:   f->cueErase = (unsigned char)v;     break;
 	case MOES_DP_STROBE:
 		f->strobeLevel = (unsigned char)(v >> 24);
 		f->strobeSpeed = (unsigned char)(v >> 16);
@@ -94,7 +96,7 @@ static unsigned char moes_fxWireValue(moes_fxFrame_t *f, unsigned char dp, unsig
 		break;
 	case MOES_DP_DIMMER:      f->dimmer = (unsigned char)v;       break;
 	case MOES_DP_SEED:        f->seed = v;                        break;
-	case MOES_DP_POSITION:    f->position = (unsigned short)v;    break;
+	case MOES_DP_POSITION:    f->position = v;                    break;
 	case MOES_DP_COLOUR_FADE: f->colourFade = (unsigned short)v;  break;
 	case MOES_DP_STYLE:       f->style = (unsigned char)v;        break;
 	default:                                                      break;
@@ -156,22 +158,28 @@ moes_fxWireStatus_e moes_fxWireParse(const unsigned char *payload, unsigned int 
 		val = payload + off + MOES_FXW_DP_HDR;
 		off += MOES_FXW_DP_HDR + vlen;
 
-		if(dp == MOES_DP_CUE_LOAD){
-			unsigned int n = vlen ? (vlen - 1u) / MOES_FX_CUE_WIRE_LEN : 0;
-			unsigned int i;
+		if(dp == MOES_DP_CUE_LOAD || dp == MOES_DP_CUE_LOAD16){
+			unsigned int head = (dp == MOES_DP_CUE_LOAD) ? 1u : 2u;   /* the start index */
+			unsigned int n = (vlen > head) ? (vlen - head) / MOES_FX_CUE_WIRE_LEN : 0;
+			unsigned int start, i;
 
 			err->reason = MOES_FXE_VALUE;
-			if(n == 0 || (vlen - 1u) != n * MOES_FX_CUE_WIRE_LEN || val[0] + n > MOES_FX_CUE_MAX){
+			if(n == 0 || n > 255u || (vlen - head) != n * MOES_FX_CUE_WIRE_LEN){
+				return MOES_FXW_INVALID;
+			}
+			start = moes_fxWireFold(val, head);
+			val += head;
+			if(start + n > MOES_FX_CUE_MAX){
 				return MOES_FXW_INVALID;
 			}
 			for(i = 0; i < n; i++){
-				if(!moes_fxCueValid(val + 1 + i * MOES_FX_CUE_WIRE_LEN, effectMax)){
+				if(!moes_fxCueValid(val + i * MOES_FX_CUE_WIRE_LEN, effectMax)){
 					err->reason = MOES_FXE_CUE;
-					err->detail = (unsigned char)(val[0] + i);
+					err->detail = (unsigned short)(start + i);
 					return MOES_FXW_INVALID;
 				}
 			}
-			if(!cueFn || !cueFn(cueCtx, val[0], val + 1, (unsigned char)n)){
+			if(!cueFn || !cueFn(cueCtx, (unsigned short)start, val, (unsigned char)n)){
 				return MOES_FXW_INVALID;
 			}
 			err->reason = MOES_FXE_MALFORMED;
@@ -191,10 +199,12 @@ moes_fxWireStatus_e moes_fxWireParse(const unsigned char *payload, unsigned int 
 	}
 
 	/* Build 43: saving and recalling in one frame has no defined order, so
-	 * neither happens rather than one of them silently winning. */
-	if((f.present & MOES_FXF_CUE_SAVE) && (f.present & MOES_FXF_CUE_RECALL)){
+	 * neither happens rather than one of them silently winning. Build 50: the
+	 * same for emptying a slot. */
+	if(((f.present & MOES_FXF_CUE_SAVE) != 0) + ((f.present & MOES_FXF_CUE_RECALL) != 0) +
+	   ((f.present & MOES_FXF_CUE_ERASE) != 0) > 1){
 		err->reason = MOES_FXE_VALUE;
-		err->dp = MOES_DP_CUE_SAVE;
+		err->dp = (f.present & MOES_FXF_CUE_SAVE) ? MOES_DP_CUE_SAVE : MOES_DP_CUE_ERASE;
 		return MOES_FXW_INVALID;
 	}
 	if(dps == 0 && loads == 0){
@@ -238,8 +248,41 @@ int moes_fxCueDraw(const unsigned char *w, moes_fxDraw_t *out)
 	       out->max <= (unsigned int)out->last - out->first + 1u && out->time100 != 0 && out->speed <= 100u;
 }
 
+int moes_fxCueNext(const unsigned char *w, unsigned char *slot)
+{
+	if(w[2] != MOES_FX_CUE_KIND_CLOCK || w[3] != MOES_FX_CLOCK_NEXT){
+		return 0;
+	}
+	*slot = w[7];
+	return 1;
+}
+
+unsigned int moes_fxCueLength(const unsigned char *w, unsigned int count)
+{
+	unsigned int zero = 0;   /* when the clock last started */
+	unsigned int t = 0;
+	unsigned char slot;
+
+	for(; count--; w += MOES_FX_CUE_WIRE_LEN){
+		t = moes_fxWireFold(w, 2);
+		if(moes_fxCueNext(w, &slot)){
+			return 0;
+		}
+		if(w[2] == MOES_FX_CUE_KIND_CLOCK){
+			zero += t;
+			t = 0;
+		}
+	}
+	return zero + t;
+}
+
 int moes_fxCueValid(const unsigned char *w, unsigned char effectMax)
 {
+	if(w[2] == MOES_FX_CUE_KIND_CLOCK){
+		unsigned int value = moes_fxWireFold(w + 4, 4);
+		return w[8] == 0 && ((w[3] == MOES_FX_CLOCK_ZERO && value == 0) ||
+		                     (w[3] == MOES_FX_CLOCK_NEXT && value < MOES_FX_CUE_SLOTS));
+	}
 	if(w[2] == MOES_FX_CUE_KIND_SET){
 		moes_fxFrame_t f;
 		return moes_fxCueSet(w, effectMax, &f);
@@ -252,16 +295,20 @@ int moes_fxCueValid(const unsigned char *w, unsigned char effectMax)
 	       (w[6] == MOES_FX_KEEP8 || w[6] <= 100u);
 }
 
+/* Four bits at a time: a long list is 8 kB, and a lamp works out its checksum
+ * between two frames of a show. */
 unsigned int moes_fxCrc32(const unsigned char *p, unsigned int n)
 {
+	static const unsigned int step[16] = {
+		0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu, 0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+		0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu, 0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+	};
 	unsigned int crc = 0xFFFFFFFFu;
-	unsigned int bit;
 
 	while(n--){
 		crc ^= *p++;
-		for(bit = 0; bit < 8u; bit++){
-			crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
-		}
+		crc = (crc >> 4) ^ step[crc & 15u];
+		crc = (crc >> 4) ^ step[crc & 15u];
 	}
 	return ~crc;
 }
@@ -316,9 +363,7 @@ unsigned int moes_fxWireReportBuild(unsigned char *buf, unsigned int cap,
 	MOES_FXW_EMIT(MOES_DP_DURATION, MOES_DPT_VALUE, st->duration, 2);
 	MOES_FXW_EMIT(MOES_DP_DENSITY,  MOES_DPT_VALUE, st->density,  1);
 	MOES_FXW_EMIT(MOES_DP_CUE_RUN,  MOES_DPT_ENUM,  st->cueRun,   1);
-	MOES_FXW_EMIT(MOES_DP_CUE_COUNT, MOES_DPT_VALUE, st->cueCount, 1);
-	MOES_FXW_EMIT(MOES_DP_CUE_SLOTS, MOES_DPT_BITMAP, st->cueSlots, 1);
-#undef MOES_FXW_EMIT
+	MOES_FXW_EMIT(MOES_DP_CUE_COUNT, MOES_DPT_VALUE, st->cueCount, 2);
 
 	return off;
 }
@@ -327,27 +372,45 @@ unsigned int moes_fxWireReport2Build(unsigned char *buf, unsigned int cap,
                                      unsigned short seq, const moes_fxReport2_t *st)
 {
 	unsigned int off = 0;
-	unsigned int i;
 
-	if(!buf || !st || cap < MOES_FXW_HDR_LEN + 51u){
+	if(!buf || !st || cap < MOES_FXW_HDR_LEN){
 		return 0;
 	}
 	buf[off++] = (unsigned char)(seq >> 8);
 	buf[off++] = (unsigned char)seq;
 
-	off = moes_fxWirePut(buf, cap, off, MOES_DP_CUE_CRC, MOES_DPT_VALUE, st->cueCrc, 4);
-	off = moes_fxWirePut(buf, cap, off, MOES_DP_DIMMER, MOES_DPT_VALUE, st->dimmer, 1);
-	off = moes_fxWirePut(buf, cap, off, MOES_DP_COLOUR_FADE, MOES_DPT_VALUE, st->colourFade, 2);
-	off = moes_fxWirePut(buf, cap, off, MOES_DP_STYLE, MOES_DPT_BITMAP, st->style, 1);
-	/* reason, datapoint and detail as one 3-byte field */
-	off = moes_fxWirePut(buf, cap, off, MOES_DP_ERROR, MOES_DPT_RAW,
-	                     ((unsigned int)st->error.reason << 16) | ((unsigned int)st->error.dp << 8) | st->error.detail, 3);
+	MOES_FXW_EMIT(MOES_DP_CUE_CRC, MOES_DPT_VALUE, st->cueCrc, 4);
+	MOES_FXW_EMIT(MOES_DP_DIMMER, MOES_DPT_VALUE, st->dimmer, 1);
+	MOES_FXW_EMIT(MOES_DP_COLOUR_FADE, MOES_DPT_VALUE, st->colourFade, 2);
+	MOES_FXW_EMIT(MOES_DP_STYLE, MOES_DPT_BITMAP, st->style, 1);
+	/* reason, datapoint and detail as one 4-byte field, the low half of detail
+	 * first: where it was when it was all there was */
+	MOES_FXW_EMIT(MOES_DP_ERROR, MOES_DPT_RAW,
+	              ((unsigned int)st->error.reason << 24) | ((unsigned int)st->error.dp << 16) |
+	              ((st->error.detail & 0xFFu) << 8) | (st->error.detail >> 8), 4);
+	MOES_FXW_EMIT(MOES_DP_CUE_SLOTS, MOES_DPT_BITMAP, st->cueSlots, 2);
+#undef MOES_FXW_EMIT
+
+	return off;
+}
+
+unsigned int moes_fxWireReport3Build(unsigned char *buf, unsigned int cap, unsigned short seq,
+                                     const unsigned int slotCrc[MOES_FX_CUE_SLOTS])
+{
+	unsigned int off = 0;
+	unsigned int i;
+
+	if(!buf || !slotCrc || cap < MOES_FXW_HDR_LEN + MOES_FXW_DP_HDR + 4u * MOES_FX_CUE_SLOTS){
+		return 0;
+	}
+	buf[off++] = (unsigned char)(seq >> 8);
+	buf[off++] = (unsigned char)seq;
 	buf[off++] = MOES_DP_SLOT_CRCS;
 	buf[off++] = MOES_DPT_RAW;
 	buf[off++] = 0;
 	buf[off++] = 4u * MOES_FX_CUE_SLOTS;
 	for(i = 0; i < 4u * MOES_FX_CUE_SLOTS; i++){
-		buf[off++] = (unsigned char)(st->slotCrc[i / 4u] >> (24u - 8u * (i % 4u)));
+		buf[off++] = (unsigned char)(slotCrc[i / 4u] >> (24u - 8u * (i % 4u)));
 	}
 	return off;
 }

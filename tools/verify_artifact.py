@@ -21,10 +21,15 @@ RAW_KNLT = b"KNLT"
 OTA_MAGIC = 0x0BEEF11E
 OTA_HEADER_SIZE = 56
 OTA_CHUNK_HEADER_SIZE = 6
-DEFAULT_RAW_MAX_SIZE = 0x68000
 DEFAULT_STAGING_BASE = 0x70000
-DEFAULT_STAGING_LIMIT = 0xD8000
+# From build 50 the stored shows lie behind the update (light/moes_shows.h). An
+# image that reaches into them would still install, but every lamp would lose
+# its shows with it.
+DEFAULT_STAGING_LIMIT = 0xB6000
 SECTOR_SIZE = 0x1000
+# The lamp erases as much flash as the whole file is long.
+OTA_FILE_EXTRA = OTA_HEADER_SIZE + OTA_CHUNK_HEADER_SIZE
+DEFAULT_RAW_MAX_SIZE = DEFAULT_STAGING_LIMIT - DEFAULT_STAGING_BASE - OTA_FILE_EXTRA
 
 
 class VerifyError(RuntimeError):
@@ -45,7 +50,7 @@ class RawImage:
 
 def staging_erase_end(raw_size: int, base: int = DEFAULT_STAGING_BASE,
                       sector_size: int = SECTOR_SIZE) -> int:
-    return base + ((raw_size + sector_size - 1) // sector_size) * sector_size
+    return base + ((raw_size + OTA_FILE_EXTRA + sector_size - 1) // sector_size) * sector_size
 
 
 def parse_raw(path: Path, raw_max_size: int, staging_base: int,

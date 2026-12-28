@@ -25,7 +25,9 @@
 #include "moes_fxrate.h"
 #include "moes_fxwire.h"
 #include "moes_color.h"
+#include "moes_nvheal.h"
 #include "moes_nvitems.h"
+#include "moes_shows.h"
 #include "light_effects.h"
 
 /* moes_fxrate.h deliberately does not include the device config, so the tick it
@@ -92,26 +94,15 @@ static u16  fxStrobeMs;    /* 0 = none */
 static u8   fxStrobeSpeed;
 static u32  fxStrobeStartMs;
 
-/* The cue list, kept in wire layout, and laid out as the record it is stored as.
- *
- * A record has one of two exact lengths (moes_nvitems.h explains why it has to be
- * exact). Up to 32 entries it is the 289 bytes of build 43, so shows stored by
- * an older build stay valid, and an older build can still read the short ones. */
-typedef struct {
-	u8 count;
-	u8 entries[MOES_FX_CUE_MAX * MOES_FX_CUE_WIRE_LEN];
-} fxList_t;
-#define FX_SHORT_LIST  32u
-#define FX_RECORD_LEN(entries)  ((u16)(1u + (entries) * MOES_FX_CUE_WIRE_LEN))
-
-static fxList_t fxList;
-static u8   fxListHas[MOES_FX_CUE_MAX / 8];   /* bit i set once entry i has arrived */
+/* The cue list, kept in wire layout, which is also how it is stored. */
+static u8   fxList[MOES_FX_CUE_MAX * MOES_FX_CUE_WIRE_LEN];
+static u8   fxListHas[(MOES_FX_CUE_MAX + 7u) / 8u];   /* bit i set once entry i has arrived */
 static bool fxListClosed;                     /* it was run, saved or read from flash: a part
                                                * that arrives now belongs to the next list */
-static u8   fxCueNext;
-static u32  fxCueStartMs;
+static u16  fxCueNext;
+static u32  fxCueStartMs;                     /* when the clock of the list was last at zero */
 
-static u8   fxCueSlots;                       /* bit n = slot n holds a show */
+static u16  fxCueSlots;                       /* bit n = slot n holds a show */
 static u32  fxSlotCrc[MOES_FX_CUE_SLOTS];
 
 /* ------------------------------------------------------------------ */
@@ -650,24 +641,75 @@ static void fxCueApply(const u8 *wire, u32 at)
 	}
 }
 
-static u32 fxCueTime(u8 entry)
+static u8 *fxCue(u16 entry)
 {
-	const u8 *w = fxList.entries + (u16)entry * MOES_FX_CUE_WIRE_LEN;
-	return ((u32)w[0] << 8) | w[1];
+	return fxList + (u32)entry * MOES_FX_CUE_WIRE_LEN;
 }
 
-static void fxSequencerStep(void)
+/* Play the loaded list from its first entry, as of `start`. */
+static void fxListStart(u32 start)
 {
-	while(g_moesFx.cueRun && fxCueNext < g_moesFx.cueCount){
-		u32 at = fxCueTime(fxCueNext);
-
-		if((fxClkMs - fxCueStartMs) < at){
-			return;
+	if(g_moesFx.cueRun == 2){
+		/* Entered late: leave out the rounds that are over. */
+		u32 length = moes_fxCueLength(fxList, g_moesFx.cueCount);
+		if(length){
+			start += (fxClkMs - start) / length * length;
 		}
-		/* As of the moment it was meant for, not of the tick that got here: so a
-		 * list keeps its rhythm, and one joined in the middle looks like the
-		 * others (build 45). */
-		fxCueApply(fxList.entries + (u16)fxCueNext * MOES_FX_CUE_WIRE_LEN, fxCueStartMs + at);
+	}
+	fxCueNext = 0;
+	fxCueStartMs = start;
+}
+
+static bool fxSlotLoad(u8 slot);
+
+/* The show goes on with the list in this slot, as of `at`. */
+static void fxListNext(u8 slot, u32 at)
+{
+	u8 run = g_moesFx.cueRun;
+
+	if(fxSlotLoad(slot)){
+		g_moesFx.cueRun = run;
+		fxListStart(at);
+		return;
+	}
+	lightFx_stop(TRUE);
+	tuyaFx_failed(MOES_FXE_SLOT_EMPTY, slot);
+	tuyaFx_stateChanged();
+}
+
+/* Everything that is due by now. FALSE: that was not all, and what could be drawn
+ * now belongs to a moment that is over. */
+static bool fxSequencerStep(void)
+{
+	bool changed = FALSE;
+
+	while(g_moesFx.cueRun && fxCueNext < g_moesFx.cueCount){
+		const u8 *wire = fxCue(fxCueNext);
+		u32 t = ((u32)wire[0] << 8) | wire[1];
+		u32 at = fxCueStartMs + t;
+		u8 slot;
+
+		if((fxClkMs - fxCueStartMs) < t){
+			return TRUE;
+		}
+		if(moes_fxCueNext(wire, &slot)){
+			/* A long list takes about a tick to load. So one at a time, also when
+			 * two of them that last no time at all send the lamp back and forth. */
+			if(changed){
+				return FALSE;
+			}
+			changed = TRUE;
+			fxListNext(slot, at);
+			continue;
+		}
+		if(wire[2] == MOES_FX_CUE_KIND_CLOCK){
+			fxCueStartMs = at;
+		}else{
+			/* As of the moment it was meant for, not of the tick that got here:
+			 * so a list keeps its rhythm, and one joined in the middle looks like
+			 * the others (build 45). */
+			fxCueApply(wire, at);
+		}
 		fxCueNext++;
 
 		if(fxCueNext >= g_moesFx.cueCount){
@@ -675,20 +717,21 @@ static void fxSequencerStep(void)
 				/* Loop: the last entry's time is the loop length. Advance the
 				 * origin by exactly that, so a loop never drifts, and restart
 				 * at most once per tick so a degenerate list cannot spin. */
-				fxCueStartMs += at;
+				fxCueStartMs = at;
 				fxCueNext = 0;
-				return;
+				return TRUE;
 			}
 			g_moesFx.cueRun = 0;
 			tuyaFx_stateChanged();
 		}
 	}
+	return TRUE;
 }
 
 /* The first entry that has not arrived; the count when the list is complete. */
-static u8 fxListGap(void)
+static u16 fxListGap(void)
 {
-	u8 i = 0;
+	u16 i = 0;
 
 	while(i < g_moesFx.cueCount && (fxListHas[i / 8u] & (1u << (i % 8u)))){
 		i++;
@@ -703,7 +746,7 @@ static bool fxListComplete(void)
 
 static u32 fxListCrc(void)
 {
-	return moes_fxCrc32(fxList.entries, (u32)g_moesFx.cueCount * MOES_FX_CUE_WIRE_LEN);
+	return moes_fxCrc32(fxList, (u32)g_moesFx.cueCount * MOES_FX_CUE_WIRE_LEN);
 }
 
 static void fxListClear(void)
@@ -714,14 +757,14 @@ static void fxListClear(void)
 	memset(fxListHas, 0, sizeof(fxListHas));
 }
 
-bool lightFx_cueLoad(u8 start, const u8 *wire, u8 n)
+bool lightFx_cueLoad(u16 start, const u8 *wire, u8 n)
 {
-	u8 *place = fxList.entries + (u16)start * MOES_FX_CUE_WIRE_LEN;
+	u8 *place = fxCue(start);
 
-	if(!wire || n == 0 || (u16)start + n > MOES_FX_CUE_MAX){
+	if(!wire || n == 0 || (u32)start + n > MOES_FX_CUE_MAX){
 		return FALSE;
 	}
-	if(start && fxListClosed && (u16)start + n <= g_moesFx.cueCount &&
+	if(start && fxListClosed && start + n <= g_moesFx.cueCount &&
 	   memcmp(place, wire, (u16)n * MOES_FX_CUE_WIRE_LEN) == 0){
 		/* The hub sends a message again when it is not sure that it arrived. */
 		return TRUE;
@@ -734,21 +777,41 @@ bool lightFx_cueLoad(u8 start, const u8 *wire, u8 n)
 		fxListClear();
 	}
 	memcpy(place, wire, (u16)n * MOES_FX_CUE_WIRE_LEN);
-	for(u8 i = start; i < start + n; i++){
+	for(u16 i = start; i < start + n; i++){
 		fxListHas[i / 8u] |= (u8)(1u << (i % 8u));
 	}
-	if((u8)(start + n) > g_moesFx.cueCount){
-		g_moesFx.cueCount = (u8)(start + n);
+	if(start + n > g_moesFx.cueCount){
+		g_moesFx.cueCount = (u16)(start + n);
 	}
 	return TRUE;
 }
 
-/* ---- Stored shows ---- */
+/* ---- Stored shows (moes_shows.c) ---- */
 
-static bool fxRecordRead(u8 item, u8 room)
+static void fxSlotNote(u8 slot, u32 crc)
 {
-	return nv_flashReadNew(1, NV_MODULE_APP, item, FX_RECORD_LEN(room), (u8 *)&fxList) == NV_SUCC &&
-	       fxList.count != 0 && fxList.count <= room;
+	fxSlotCrc[slot] = crc;
+	if(crc){
+		fxCueSlots |= (u16)(1u << slot);
+	}else{
+		fxCueSlots &= (u16)~(1u << slot);
+	}
+}
+
+/* Is the list something this firmware can play, `count` entries from the front? */
+static bool fxListTake(u16 count)
+{
+	for(u16 i = 0; i < count; i++){
+		if(!moes_fxCueValid(fxCue(i), MOES_EF_MAX)){
+			return FALSE;
+		}
+	}
+	if(count){
+		memset(fxListHas, 0xFF, sizeof(fxListHas));
+		fxListClosed = TRUE;
+		g_moesFx.cueCount = count;
+	}
+	return count != 0;
 }
 
 /* Load a slot into the list, replacing it. A running list stops first, its
@@ -756,44 +819,52 @@ static bool fxRecordRead(u8 item, u8 room)
  * something stops it, exactly as with an upload. */
 static bool fxSlotLoad(u8 slot)
 {
-	u8 item = (u8)(MOES_NV_ITEM_FX_CUE_SLOT0 + slot);
+	u32 crc;
 
 	fxListClear();
-	if(!fxRecordRead(item, MOES_FX_CUE_MAX) && !fxRecordRead(item, FX_SHORT_LIST)){
+	if(!fxListTake(moes_showsLoad(slot, fxList, &crc))){
+		fxSlotNote(slot, 0);     /* whoever asks shall hear that it is not there */
 		return FALSE;
 	}
-	for(u8 i = 0; i < fxList.count; i++){
-		if(!moes_fxCueValid(fxList.entries + (u16)i * MOES_FX_CUE_WIRE_LEN, MOES_EF_MAX)){
-			return FALSE;
-		}
-	}
-	memset(fxListHas, 0xFF, sizeof(fxListHas));
-	fxListClosed = TRUE;
-	g_moesFx.cueCount = fxList.count;
+	fxSlotNote(slot, crc);
 	return TRUE;
 }
 
 static bool fxSlotSave(u8 slot)
 {
-	u8 item = (u8)(MOES_NV_ITEM_FX_CUE_SLOT0 + slot);
-	u8 count = g_moesFx.cueCount;
-	u8 room = (count > FX_SHORT_LIST) ? MOES_FX_CUE_MAX : FX_SHORT_LIST;
-	u8 other = MOES_FX_CUE_MAX + FX_SHORT_LIST - room;
-
-	fxList.count = count;
-	memset((u8 *)&fxList + FX_RECORD_LEN(count), 0, FX_RECORD_LEN(room) - FX_RECORD_LEN(count));
-	/* After stack_init() by construction: this is a command handler. A show is
-	 * stored once, not per run. */
-	if(nv_flashWriteNew(1, NV_MODULE_APP, item, FX_RECORD_LEN(room), (u8 *)&fxList) != NV_SUCC){
+	if(!moes_showsSave(slot, fxList, g_moesFx.cueCount)){
 		return FALSE;
 	}
-	/* The store tells items apart by their length as well, so a list of the
-	 * other length is still there. Should the power go right here, the long one
-	 * counts: the show from before or the new one, in one piece either way. */
-	(void)nv_flashSingleItemRemove(NV_MODULE_APP, item, FX_RECORD_LEN(other));
-	fxCueSlots |= (u8)(1u << slot);
-	fxSlotCrc[slot] = fxListCrc();
+	fxSlotNote(slot, fxListCrc());
 	return TRUE;
+}
+
+/* Builds 43 to 48 kept four shows among the settings, each an item of a count and
+ * 64 or 32 entries. Whatever is there now is later than what the slot holds: this
+ * build writes none. It moves to its new place once, and only then goes. */
+static void fxOldShowMove(u8 slot)
+{
+	static const u8 room[2] = {64, 32};      /* the long one counted when both were there */
+	u8 item = (u8)(MOES_NV_ITEM_FX_CUE_SLOT0 + slot);
+
+	for(u8 i = 0; i < 2; i++){
+		u16 len = (u16)(1u + room[i] * MOES_FX_CUE_WIRE_LEN);
+		u8 *old = fxList + sizeof(fxList) - len;
+
+		if(nv_flashReadNew(1, NV_MODULE_APP, item, len, old) != NV_SUCC || old[0] == 0 || old[0] > room[i]){
+			continue;
+		}
+		fxListClear();
+		g_moesFx.cueCount = old[0];
+		memcpy(fxList, old + 1, (u16)old[0] * MOES_FX_CUE_WIRE_LEN);
+		if(fxListTake(g_moesFx.cueCount) && fxSlotSave(slot)){
+			/* The other one first: if the power goes in between, this one is still
+			 * the one that is found. */
+			(void)nv_flashSingleItemRemove(NV_MODULE_APP, item, (u16)(1u + room[1 - i] * MOES_FX_CUE_WIRE_LEN));
+			(void)nv_flashSingleItemRemove(NV_MODULE_APP, item, len);
+		}
+		return;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -805,7 +876,9 @@ static s32 fxTick(void *arg)
 	(void)arg;
 
 	fxClockUpdate();
-	fxSequencerStep();
+	if(!fxSequencerStep()){
+		return MOES_EFFECT_TICK_MS;    /* on its way to a later part of the show */
+	}
 
 	if(fxFading && (fxClkMs - fxFadeStartMs) >= fxFadeMs){
 		fxFading = FALSE;
@@ -912,7 +985,7 @@ static void fxSetIndex(u8 index)
 	}
 }
 
-u8 lightFx_applyFrame(const moes_fxFrame_t *f, u8 *detail)
+u8 lightFx_applyFrame(const moes_fxFrame_t *f, u16 *detail)
 {
 	u8 run = (f->present & MOES_FXF_CUE_RUN) ? f->cueRun : 0;
 	bool effect = (f->present & MOES_FXF_EFFECT) && f->effect != MOES_EF_STEADY;
@@ -944,6 +1017,13 @@ u8 lightFx_applyFrame(const moes_fxFrame_t *f, u8 *detail)
 	if((f->present & MOES_FXF_CUE_SAVE) && !fxSlotSave(f->cueSave)){
 		*detail = f->cueSave;
 		return MOES_FXE_FLASH;
+	}
+	if(f->present & MOES_FXF_CUE_ERASE){
+		if(!moes_showsErase(f->cueErase)){
+			*detail = f->cueErase;
+			return MOES_FXE_FLASH;
+		}
+		fxSlotNote(f->cueErase, 0);
 	}
 	if(run || (f->present & MOES_FXF_CUE_SAVE)){
 		fxListClosed = TRUE;
@@ -979,22 +1059,16 @@ u8 lightFx_applyFrame(const moes_fxFrame_t *f, u8 *detail)
 		fxBlackout = FALSE;
 	}
 	if(run){
-		bool loop = (run == 2 || run == 4);
-		u32 position = (f->present & MOES_FXF_POSITION) ? f->position : 0;
-		u32 length = fxCueTime((u8)(g_moesFx.cueCount - 1u));
-
 		if(!fxTake()){
 			return MOES_FXE_BUSY;
 		}
-		if(loop && length){
-			position %= length;
-		}
 		fxBlackout = FALSE;
-		g_moesFx.cueRun = loop ? 2 : 1;
-		fxCueNext = 0;
-		fxCueStartMs = at - position;
+		g_moesFx.cueRun = (run == 2 || run == 4) ? 2 : 1;
+		fxListStart(at - ((f->present & MOES_FXF_POSITION) ? f->position : 0));
 		/* Entries due by now land now, not one tick later. */
-		fxSequencerStep();
+		if(!fxSequencerStep()){
+			return MOES_FXE_NONE;      /* the ticks go on from there */
+		}
 	}
 	if(lightFx_active()){
 		fxRender();
@@ -1024,18 +1098,20 @@ void lightFx_report(moes_fxReport_t *out)
 	out->density = g_moesFx.density;
 	out->cueRun = g_moesFx.cueRun;
 	out->cueCount = g_moesFx.cueCount;
-	out->cueSlots = fxCueSlots;
 }
 
 void lightFx_report2(moes_fxReport2_t *out)
 {
 	out->cueCrc = fxListComplete() ? fxListCrc() : 0;
-	for(u8 i = 0; i < MOES_FX_CUE_SLOTS; i++){
-		out->slotCrc[i] = fxSlotCrc[i];
-	}
+	out->cueSlots = fxCueSlots;
 	out->dimmer = g_moesFx.dimmer;
 	out->style = g_moesFx.style;
 	out->colourFade = g_moesFx.colourFade;
+}
+
+const u32 *lightFx_slotCrcs(void)
+{
+	return fxSlotCrc;
 }
 
 void lightFx_init(void)
@@ -1057,16 +1133,19 @@ void lightFx_nvLoad(void)
 	if(moes_nvReadByteExact(MOES_NV_ITEM_FX_INDEX, &v) == NV_SUCC){
 		g_moesFx.index = v;
 	}
+}
 
-	/* See what is in the slots. Slot 0 comes last, because that one stays
-	 * loaded: it is the default show, and a cue_run after a power cut plays it
-	 * without an upload. */
+void lightFx_showsLoad(void)
+{
+	moes_showsInit(moes_nvHealErased());
+	for(u8 slot = 0; slot < MOES_FX_CUE_SLOTS_48; slot++){
+		fxOldShowMove(slot);
+	}
+	/* See what is in the slots, and that it is in order. Slot 0 comes last,
+	 * because that one stays loaded: it is the default show, and a cue_run after a
+	 * power cut plays it without an upload. */
 	for(u8 slot = MOES_FX_CUE_SLOTS; slot-- > 0; ){
-		fxSlotCrc[slot] = 0;
-		if(fxSlotLoad(slot)){
-			fxCueSlots |= (u8)(1u << slot);
-			fxSlotCrc[slot] = fxListCrc();
-		}
+		(void)fxSlotLoad(slot);
 	}
 }
 

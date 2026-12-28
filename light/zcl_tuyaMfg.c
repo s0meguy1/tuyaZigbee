@@ -95,13 +95,15 @@ static moes_fxError_t tuyaFx_error;
  * seconds if it went to a group (build 45).
  *
  * Build 45 has a second report, with what the first has no room for. It goes out
- * with every answer to a query, and else only when something in it is new. */
+ * with every answer to a query, and else only when something in it is new. The
+ * same goes for the third, of build 50, with the checksums of the stored shows. */
 static bool tuyaFx_reportsArmed = FALSE;
 static u16  tuyaFx_reportAddr = 0x0000;
 static u8   tuyaFx_reportEp = 1;
 static u16  tuyaFx_reportSeq = 0;
 static ev_timer_event_t *tuyaFx_reportTimer = NULL;
 static bool tuyaFx_report2Due = FALSE;
+static bool tuyaFx_report3Due = FALSE;
 
 static void tuyaFx_send(u8 *buf, u32 len)
 {
@@ -157,6 +159,10 @@ static void tuyaFx_reportSend(void)
 		more.error = tuyaFx_error;
 		tuyaFx_send(buf, moes_fxWireReport2Build(buf, sizeof(buf), tuyaFx_reportSeq++, &more));
 	}
+	if(tuyaFx_report3Due){
+		tuyaFx_report3Due = FALSE;
+		tuyaFx_send(buf, moes_fxWireReport3Build(buf, sizeof(buf), tuyaFx_reportSeq++, lightFx_slotCrcs()));
+	}
 }
 
 static s32 tuyaFx_reportTimerCb(void *arg)
@@ -183,18 +189,26 @@ void tuyaFx_stateChanged(void)
 	}
 }
 
+void tuyaFx_failed(u8 reason, u16 detail)
+{
+	tuyaFx_error.reason = reason;
+	tuyaFx_error.dp = 0;
+	tuyaFx_error.detail = detail;
+	tuyaFx_report2Due = TRUE;
+	if(reason == MOES_FXE_SLOT_EMPTY || reason == MOES_FXE_FLASH){
+		tuyaFx_report3Due = TRUE;   /* a stored show may have turned out to be damaged */
+	}
+}
+
 /* ---- frame application ---- */
 
 static bool tuyaFx_apply(const moes_fxFrame_t *f)
 {
-	u8 detail;
+	u16 detail;
 	u8 reason = lightFx_applyFrame(f, &detail);
 
 	if(reason != MOES_FXE_NONE){
-		tuyaFx_error.reason = reason;
-		tuyaFx_error.dp = 0;
-		tuyaFx_error.detail = detail;
-		tuyaFx_report2Due = TRUE;
+		tuyaFx_failed(reason, detail);
 	}
 	return reason == MOES_FXE_NONE;
 }
@@ -217,7 +231,7 @@ static void tuyaFx_waitCancel(u8 place)
 	}
 }
 
-static int tuyaFx_cueLoadCb(void *ctx, u8 start, const u8 *entries, u8 n)
+static int tuyaFx_cueLoadCb(void *ctx, u16 start, const u8 *entries, u8 n)
 {
 	(void)ctx;
 	return lightFx_cueLoad(start, entries, n) ? 1 : 0;
@@ -226,8 +240,10 @@ static int tuyaFx_cueLoadCb(void *ctx, u8 start, const u8 *entries, u8 n)
 /* ---- Tuya datapoint frame: [seq u16][dpid][type][len16BE][value]... ---- */
 static status_t tuyaFx_frame(zclIncoming_t *pInMsg, bool unicast)
 {
-	/* What the second report says of it. */
-	const u32 inReport2 = MOES_FXF_DIMMER | MOES_FXF_STYLE | MOES_FXF_COLOUR_FADE | MOES_FXF_CUE_SAVE | MOES_FXF_CUE_RECALL;
+	/* What the second and the third report say of it. */
+	const u32 inReport2 = MOES_FXF_DIMMER | MOES_FXF_STYLE | MOES_FXF_COLOUR_FADE | MOES_FXF_CUE_SAVE | MOES_FXF_CUE_RECALL |
+						  MOES_FXF_CUE_ERASE;
+	const u32 inReport3 = MOES_FXF_CUE_SAVE | MOES_FXF_CUE_ERASE;
 	moes_fxFrame_t f;
 	moes_fxError_t err;
 	moes_fxWireStatus_e st;
@@ -253,6 +269,9 @@ static status_t tuyaFx_frame(zclIncoming_t *pInMsg, bool unicast)
 	}
 	if(f.present & inReport2){
 		tuyaFx_report2Due = TRUE;
+	}
+	if(f.present & inReport3){
+		tuyaFx_report3Due = TRUE;
 	}
 
 	place = (f.present & MOES_FXF_ACTIONS) ? FX_WAIT_SHOW : FX_WAIT_SETTINGS;
@@ -298,6 +317,7 @@ static status_t tuyaMfg_cmdHandler(zclIncoming_t *pInMsg)
 	if(query){
 		/* "Report everything to whoever asked." */
 		tuyaFx_report2Due = TRUE;
+		tuyaFx_report3Due = TRUE;
 		if(unicast){
 			tuyaFx_reportSend();
 		}else{

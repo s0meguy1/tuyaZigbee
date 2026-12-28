@@ -554,6 +554,15 @@ void user_init(bool isRetention)
 	/* And store it: a lamp that is set to toggle at every start needs to know. */
 	gLightCtx.lightAttrsChanged = TRUE;
 
+#if MOES_TS0505B
+	/* Build 50: the stored shows, now that the light is on. Not in a lamp that has
+	 * just crashed several times in a row: should it ever be a show that brings it
+	 * down, it still can be reached, and updated. */
+	if(!moes_healthCrashing()){
+		lightFx_showsLoad();
+	}
+#endif
+
 	/* User's Task */
 #if ZBHCI_EN
 	zbhciInit();
