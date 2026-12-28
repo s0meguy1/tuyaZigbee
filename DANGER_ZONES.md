@@ -241,6 +241,13 @@ looks like a lamp that is out of reach.
 * **Never write a lower number**, not in a test either. A bench tool that did so into a
   lamp that had just restarted looked exactly like the fault itself.
 * A wipe keeps the number on purpose: `nv_resetToFactoryNew()` leaves module 4 alone.
+* **Known and left alone:** a review found three rare gaps in the library's own storing
+  (`drv_nv.c`), older than build 52. A power cut between the two bytes of a sector's mark
+  loses the number, and the lamp begins at 1024: that is some 50 microseconds at every
+  change of sector, a few to a hundred times a year. A cut inside the second entry of a
+  sector that was started after a fault can leave a number that passes for a good one. And
+  a sector that can not be written is tried again instead of the other one. The pretend
+  flash writes up to four bytes in one go (`sim.c`), so the host tests show none of this.
 
 **On the bench:** move the number past a multiple in steps, leave it there for 35 seconds
 (the neighbours learn it from the status message the lamp sends every 15 seconds),
