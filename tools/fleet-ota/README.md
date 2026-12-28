@@ -3,8 +3,8 @@
 `moes_fleet_ota.sh` updates many MOES TS0505B fixtures that already run this
 firmware to a newer build, over the air, one fixture at a time, through
 zigbee2mqtt. It is the script that carried a 49-fixture house through builds
-37, 40, 43 and 44, with the house-specific parts turned into arguments. (Build 48
-went out with another tool, which knows that house's circuits and reads its power
+37, 40, 43 and 44, with the house-specific parts turned into arguments. (Builds 48
+to 52 went out with another tool, which knows that house's circuits and reads its power
 meters after each fixture; this one asks for the same fast transfer now, and was tried
 with it on a bench fixture.)
 

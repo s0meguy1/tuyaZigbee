@@ -25,12 +25,11 @@ installed over the air, keeps the stock Tuya bootloader, and preserves the
 fixture's identity so zigbee2mqtt and Home Assistant see the same device
 afterwards.
 
-**Current release: [build 50](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b50)**
-(2026-12-28): room for big light shows, see [below](#build-50-long-light-shows). It has
-one [known issue](#known-issue-sometimes-not-heard-right-after-a-restart), a mild one,
-that a later build will fix. Everything of
-[build 48](#build-48-everything-new-since-build-44) is in it: updates over the air in
-a minute and a half, a brightness slider that works from 1 to 100 %, brighter colours,
+**Current release: [build 52](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b52)**
+(2026-12-28): a fixture is [heard right after every restart](#build-52-heard-right-after-a-restart),
+and since [build 50](#build-50-long-light-shows) there is room for big light shows.
+Everything of [build 48](#build-48-everything-new-since-build-44) is in it: updates over
+the air in a minute and a half, a brightness slider that works from 1 to 100 %, brighter colours,
 white strobes, draws and a dimmer for shows, a lamp that finds its own way back to the
 hub, and health numbers.
 
@@ -202,15 +201,15 @@ Each release carries its images and a `SHA256SUMS`. Download and verify before
 you flash anything:
 
 ```sh
-gh release download b50 --repo s0meguy1/tuyaZigbee --pattern '*'
+gh release download b52 --repo s0meguy1/tuyaZigbee --pattern '*'
 sha256sum -c SHA256SUMS
 ```
 
-**Build 50 comes as an update only**, for a fixture that already runs this
+**Build 52 comes as an update only**, for a fixture that already runs this
 firmware. No stock fixture has been converted with it, and that first step is the
 one that can brick something. The last CONVERT image that stock fixtures here
 really took is [build 40's](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b40):
-convert with that, then update to 44, to 48 and to 50.
+convert with that, then update to 44, to 48, to 50 and to 52.
 
 Or without `gh`, grab the assets from the release page and check them the same
 way. **Verify the sha256 at both ends** — the machine you downloaded to and the
@@ -306,7 +305,8 @@ reversible — is in
 
 ### Build 52: heard right after a restart
 
-A small repair, and nothing else: shows, settings and messages are those of build 50.
+A small repair, and nothing else: shows, settings, messages and the converter are those
+of build 50. Coming from there, just update.
 
 After about one restart in fifty a fixture did what it was told, but its answers and
 reports were lost for up to two minutes (see the
@@ -316,8 +316,9 @@ moment. This build stores it by distance, and the first start after an update go
 ahead.
 
 Measured on the bench, with the same forced jump before the restart: build 50 left 41 of
-144 questions unanswered, build 52 none of 48. What to look out for in the code:
-[DANGER_ZONES.md](DANGER_ZONES.md) #10.
+144 questions unanswered, build 52 none of 48. In the house, each of the 49 fixtures was
+heard within ten seconds of the last block of its update. What to look out for in the
+code: [DANGER_ZONES.md](DANGER_ZONES.md) #10.
 
 ### Build 50: long light shows
 
@@ -347,7 +348,7 @@ What to look out for in the code: [DANGER_ZONES.md](DANGER_ZONES.md) #9.
 
 ### Known issue: sometimes not heard right after a restart
 
-**Build 50 has it, and so has every build before it. [Build 52](#build-52-heard-right-after-a-restart) fixes it.**
+**Fixed in [build 52](#build-52-heard-right-after-a-restart). Build 50 has it, and so has every build before it.**
 
 * **What you see:** now and then a fixture that has just restarted, after an update or
   a power cut, does not answer. A `/get` times out, zigbee2mqtt reports a command as
@@ -554,24 +555,23 @@ byte-for-byte build 43.
 
 ### Status, honestly
 
-**Build 50 is the current release** (`v1.50s3.3`, file version `0x11323003`,
-[release b50](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b50)).
+**Build 52 is the current release** (`v1.52s3.3`, file version `0x11343003`,
+[release b52](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b52)).
 Build 37 introduced the light-show engine in its working form, builds 38-40
 made `transition:` fades smooth, build 43 took the fade to black and put
 stored shows on the chip, build 44 fixed a dim turn-on with a fade switching
-itself off, build 48 is everything in its section above, and build 50 made room for
-long shows.
+itself off, build 48 is everything in its section above, build 50 made room for long
+shows, and build 52 is heard right after a restart.
 
-* **It runs on all 49 fixtures of one house** since 2026-12-27, build 48 did since the
-  day before: updated over the air one after the other, first one fixture, then the
-  rest. After each update the tool compared build, settings, groups, show number and
-  stored shows with before, and let the fixture check its own program. None was lost.
-  One did not answer right after its restart, which is the
-  [known issue](#known-issue-sometimes-not-heard-right-after-a-restart).
-* **On the bench** the same image went onto a fixture by wire and over the air, from
-  48, back to 48, and to a higher number with all sixteen slots full. The processor
-  was stopped twelve times while it was storing a show, and a show of 75 seconds over
-  two lists was measured at the LED outputs.
+* **It runs on all 49 fixtures of one house** since 2026-12-28: updated over the air
+  from build 50 one after the other, first one fixture, then the rest. After each update
+  the tool compared build, settings, groups, show number and stored shows with before,
+  and let the fixture check its own program. None was lost, and none needed a second try.
+* **On the bench** the same image went onto a fixture by wire and over the air, from 50,
+  back to 50, and to 52 again. The shows are build 50's, unchanged. With that one the
+  processor was stopped twelve times while it was storing a show, sixteen full slots were
+  kept over an update, and a show of 75 seconds over two lists was measured at the LED
+  outputs.
 * **On a PC** the firmware's own code runs as a pretend lamp
   (`tools/lamp_hosttest/`): power cuts at every single flash write, lost and late
   update blocks, a hub that is gone for a minute or for three days, and a house of
@@ -584,7 +584,7 @@ long shows.
 Not proven:
 
 * No long soak yet. Builds 37 to 44 ran for weeks to months in the same house,
-  build 48 for a day, build 50 since the day before it was released.
+  build 48 for a day, build 50 for a night, build 52 since the morning of its release.
 * The self-repair has been provoked on the bench and in the simulation. In the
   house one fixture has used its first steps so far; the restart in the dark has
   not been needed.
