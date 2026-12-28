@@ -28,7 +28,7 @@ bit, and an update takes the four stored shows along. What is new is refused by 
 older lamp, and the converter does not send it to a group that has one in it.
 
 16 slots of 900 steps are 14,400 steps in every lamp; the busiest show written so far
-takes about 90. For orientation: a list with ten changes a second is full after a
+takes about 320. For orientation: a list with ten changes a second is full after a
 minute and a half, one with a change every two seconds after half an hour.
 
 ## New in build 45
