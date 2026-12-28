@@ -353,7 +353,6 @@ unsigned int moes_fxWireReportBuild(unsigned char *buf, unsigned int cap,
 
 	MOES_FXW_EMIT(MOES_DP_EFFECT,   MOES_DPT_ENUM,  st->effect,   1);
 	MOES_FXW_EMIT(MOES_DP_SPEED,    MOES_DPT_VALUE, st->speed,    1);
-	MOES_FXW_EMIT(MOES_DP_PHASE,    MOES_DPT_VALUE, st->phase,    2);
 	MOES_FXW_EMIT(MOES_DP_HUE,      MOES_DPT_VALUE, hue,          2);
 	MOES_FXW_EMIT(MOES_DP_SAT,      MOES_DPT_VALUE, st->sat,      1);
 	MOES_FXW_EMIT(MOES_DP_INDEX,    MOES_DPT_VALUE, st->index,    1);
@@ -364,6 +363,9 @@ unsigned int moes_fxWireReportBuild(unsigned char *buf, unsigned int cap,
 	MOES_FXW_EMIT(MOES_DP_DENSITY,  MOES_DPT_VALUE, st->density,  1);
 	MOES_FXW_EMIT(MOES_DP_CUE_RUN,  MOES_DPT_ENUM,  st->cueRun,   1);
 	MOES_FXW_EMIT(MOES_DP_CUE_COUNT, MOES_DPT_VALUE, st->cueCount, 2);
+	/* In this one because whoever is about to start a stored show writes some
+	 * setting first, and learns from the answer that the show is there. */
+	MOES_FXW_EMIT(MOES_DP_CUE_SLOTS, MOES_DPT_BITMAP, st->cueSlots, 2);
 
 	return off;
 }
@@ -388,7 +390,7 @@ unsigned int moes_fxWireReport2Build(unsigned char *buf, unsigned int cap,
 	MOES_FXW_EMIT(MOES_DP_ERROR, MOES_DPT_RAW,
 	              ((unsigned int)st->error.reason << 24) | ((unsigned int)st->error.dp << 16) |
 	              ((st->error.detail & 0xFFu) << 8) | (st->error.detail >> 8), 4);
-	MOES_FXW_EMIT(MOES_DP_CUE_SLOTS, MOES_DPT_BITMAP, st->cueSlots, 2);
+	MOES_FXW_EMIT(MOES_DP_PHASE, MOES_DPT_VALUE, st->phase, 2);
 #undef MOES_FXW_EMIT
 
 	return off;

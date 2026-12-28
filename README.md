@@ -25,11 +25,12 @@ installed over the air, keeps the stock Tuya bootloader, and preserves the
 fixture's identity so zigbee2mqtt and Home Assistant see the same device
 afterwards.
 
-**Current release: [build 48](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b48)**
-(2026-12-26). New in it, in full [below](#build-48-everything-new-since-build-44):
-updates over the air in a minute and a half, a brightness slider that works from
-1 to 100 %, brighter colours, light shows with white strobes, draws, a dimmer and
-64 steps, a lamp that finds its own way back to the hub, and health numbers.
+**Current release: build 50** (2026-12-27): room for big light shows, see
+[below](#build-50-long-light-shows). Everything of
+[build 48](#build-48-everything-new-since-build-44) is in it: updates over the air in
+a minute and a half, a brightness slider that works from 1 to 100 %, brighter colours,
+white strobes, draws and a dimmer for shows, a lamp that finds its own way back to the
+hub, and health numbers.
 
 ### What it looks like
 
@@ -82,8 +83,9 @@ What you can control, all of it readable back from the device:
 | `light_show_duration` | run for N milliseconds, then stop |
 | `light_show_density` | how much of a `burst` is sparks |
 | `light_show_cue` | several of the above plus a delay, in one atomic frame |
-| `light_show_cue_list` / `_cue_run` | up to 64 timed steps (32 until build 44), uploaded (7 per frame) and then played by the chip at 50 fps |
-| `light_show_cue_save` / `_cue_recall` / `_cue_slots` | shows **stored in flash on the chip**, four slots; slot 0 comes back at power-up; recall + run is one frame (build 43) |
+| `light_show_cue_list` / `_cue_run` | up to 900 timed steps (64 until build 48), uploaded (7 per frame) and then played by the chip at 50 fps |
+| `light_show_cue_save` / `_cue_recall` / `_cue_erase` / `_cue_slots` | shows **stored in flash on the chip**, sixteen slots (four until build 48); slot 0 comes back at power-up; recall + run is one frame (build 43) |
+| `next_slot` in the last step | the show goes on with another stored list, on all fixtures at once and without a message (build 50) |
 | `light_show_strobe` | a white strobe over whatever the show draws, which runs on underneath (build 45) |
 | `draw` in a step, `seed` with the start | the fixtures work out among themselves who strobes: exactly as many as asked for, different every run, no messages (build 45) |
 | `light_show_dimmer` | scales everything a show draws; 0 is an unseen rehearsal (build 45) |
@@ -95,14 +97,14 @@ What you can control, all of it readable back from the device:
 
 Four of those are worth calling out:
 
-* **Shows live on the chip.** Save an uploaded cue list into one of four flash
+* **Shows live on the chip.** Save an uploaded cue list into one of sixteen flash
   slots and it survives power cuts; slot 0 reloads itself at power-up, and one
   group frame (`{"light_show_cue": {"cue_recall": 2, "cue_run": "run"}}`)
   recalls and starts a stored show on every fixture at once. Uploading is a
   one-time cost per show, not a pre-show ritual. (Build 43.)
-* **A cue list moves choreography off the network.** Upload up to 64 timed
-  steps, trigger them with one frame, and the chip plays the sequence itself.
-  A thirty-second show stops being dozens of frames fighting for airtime.
+* **A cue list moves choreography off the network.** Upload up to 900 timed
+  steps, trigger them with one frame, and the chip plays the sequence itself, for
+  seconds or for hours. A show stops being dozens of frames fighting for airtime.
 * **Deferred execution makes group sync tight.** A frame carrying a delay is
   applied by every member at the same moment after receipt, rather than
   whenever each frame happens to arrive.
@@ -299,6 +301,32 @@ closed throughout.
 Full procedure — including the SWire backup that is the only thing making this
 reversible — is in
 [docs/moes_ts0505b_conversion.md](docs/moes_ts0505b_conversion.md).
+
+### Build 50: long light shows
+
+The area an update is received into is almost twice as big as an update. Its end, 136
+of the chip's 1024 KB, did nothing. Now it holds light shows.
+
+* **900 steps in a list** instead of 64, and **sixteen stored shows** instead of four:
+  14,400 steps in every fixture.
+* **No end at 65.5 seconds.** A step's time may be anything up to a day.
+* **Shows go on by themselves.** The last step of a list can name the slot the show
+  continues with. All fixtures of a room change over in the same fiftieth of a second,
+  without a message. An intro can lead into a loop, or a chain of lists run all evening.
+* **A slot can be emptied** (`light_show_cue_erase`).
+* **Safe to store at any time:** the new show is written and read back before the old
+  one goes, so a power cut leaves one of the two, complete. The slots take turns with
+  the places in the flash, so none wears out first.
+* **Nothing to do when updating.** Shows, settings and groups of build 48 move over by
+  themselves, and everything written for build 48 plays as before. An older build still
+  goes on over the air, but it finds the slots empty.
+* Should a stored show ever crash a fixture, it starts without its shows after the
+  fourth crash in a row, and can be reached and updated.
+* The converter has to be the new one before the first fixture is updated. It speaks to
+  older builds as before.
+
+How to write such shows: [docs/light_show.md](docs/light_show.md#new-in-build-50-long-shows).
+What to look out for in the code: [DANGER_ZONES.md](DANGER_ZONES.md) #9.
 
 ### Build 48: everything new since build 44
 

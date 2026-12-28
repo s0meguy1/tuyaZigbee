@@ -2,10 +2,10 @@
 // question per line on stdin, one answer per line on stdout. See test_converter.py.
 //
 //   {"op":"set","key":K,"value":V,"builds":[45],"group":false}
-//       -> {"frames":[hex, ...],"state":{...}} or {"error":"..."}
+//       -> {"frames":[hex, ...],"state":{...}} or {"error":"...","frames":[what went out before it]}
 //   {"op":"get","key":K,"builds":[45]}   -> {"frames":[...],"reads":[[4,5],...]}
 //   {"op":"heard","lamp":1,"frame":hex,"cluster":61184}  -> {"state":{...}}
-//   {"op":"exposes","build":45}          -> {"names":[...]}
+//   {"op":"exposes","build":45}          -> {"names":[...],"list":[...]}
 const path = require('node:path');
 const readline = require('node:readline');
 const {Zcl} = require('zigbee-herdsman');
@@ -61,8 +61,12 @@ const ops = {
         const c = raw.toZigbee.find((x) => x.key?.includes(q.key));
         if (!c) return {error: `no converter for ${q.key}`};
         const meta = {message: {[q.key]: q.value}, state: {}, options: {}, mapped: raw, publish: () => {}, device: undefined};
-        const res = await c.convertSet(target(q, out), q.key, q.value, meta);
-        return {...out, state: res?.state ?? {}};
+        try {
+            const res = await c.convertSet(target(q, out), q.key, q.value, meta);
+            return {...out, state: res?.state ?? {}};
+        } catch (error) {
+            return {error: String(error.message ?? error), frames: out.frames};
+        }
     },
     get: async (q) => {
         const out = {frames: [], reads: []};
@@ -94,7 +98,7 @@ const ops = {
     },
     exposes: async (q) => {
         const list = raw.exposes(new Device(q.build, 1), {});
-        return {names: list.map((e) => e.property ?? e.name), json: JSON.stringify(list).length};
+        return {names: list.map((e) => e.property ?? e.name), json: JSON.stringify(list).length, list};
     },
     definition: async () => ({model: definition.model, keys: raw.toZigbee.flatMap((c) => c.key ?? [])}),
 };

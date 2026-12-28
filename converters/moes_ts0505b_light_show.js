@@ -79,6 +79,36 @@
  *   fixtures answering every cue would eat the show's airtime), so after a
  *   group write the published state is optimistic, as before.
  *
+ * BUILD 50 (2026-12-27). Long shows. As with build 45, what is new is refused
+ * for a group that still holds an older lamp; everything an older lamp can do
+ * goes out in the same bytes as before, to it and to a new one.
+ *
+ *   light_show_cue_list  900 entries, and t up to a day (86,400,000 ms). t is
+ *                        still the time from the start of the show. On the wire
+ *                        it has two bytes, 65.5 s, so in a longer list this
+ *                        converter puts in entries that start the lamp's clock
+ *                        again, where they are needed. They count towards the
+ *                        900 and are in light_show_cue_count and _crc. In a loop
+ *                        the last entry's t is the loop length, as ever. With an
+ *                        entry at least every 65.5 s one list reaches 16 hours; a
+ *                        longer show takes a second one, see next_slot.
+ *                        900 entries are 129 messages: send them well before the
+ *                        show, and compare the checksum afterwards.
+ *   next_slot            in the last entry of a list: the show goes on with the
+ *                        list in that flash slot, at this t, without a message:
+ *                        {"t":600000,"next_slot":5}. The entries of that list
+ *                        count from there. Started with "loop" the show repeats
+ *                        the list that has no next_slot, or goes round all of them
+ *                        if the last one goes on to the first. The draws of a list
+ *                        count from 0 again and so would pick the same lamps in
+ *                        the same order as the first list's: give the first draw
+ *                        of each range a `number` to go on from.
+ *   light_show_cue_save / _recall   slots 0-15 instead of 0-3.
+ *   light_show_cue_erase empties a slot; also `cue_erase` in light_show_cue. One
+ *                        message can save, recall or erase, not two of them.
+ *   position             in light_show_cue: up to a day as well.
+ *   light_show_slot_crcs has 16 values, the first four where they always were.
+ *
  * --------------------------------------------------------------------------
  * WHY NOT THE STOCK `effect` EXPOSE
  *
@@ -118,13 +148,20 @@
  *     0x73 index      0..254, 255 none (NV)     0x7A density  0 auto, 1..100
  *     0x74 spread     0..359                    0x7B cue_load raw, 0x7C cue_run
  *                                               0x7D cue_count (report only)
- *     0x7E cue_save, 0x7F cue_recall  slot 0-3  0x80 cue_slots (report only)
+ *     0x7E cue_save, 0x7F cue_recall  slot      0x80 cue_slots (report only)
+ *          0-3, from build 50 0-15
  *   build 45:
- *     0x81 strobe     [level][speed][ms u16]    0x85 slot_crcs  4 x u32 (report only)
+ *     0x81 strobe     [level][speed][ms u16]    0x85 slot_crcs  u32 each (report only)
  *     0x82 dimmer     0..100 %                  0x86 position   ms, with cue_run
  *     0x83 seed       u32                       0x87 color_fade ms
  *     0x84 cue_crc    u32 (report only)         0x88 style      bits
  *                                               0x89 error      (report only)
+ *   build 50:
+ *     0x8A cue_load16 raw, start of two bytes   0x8B cue_erase  slot 0-15
+ * and three reports have another width: cue_count 2 bytes instead of 1, cue_slots
+ * 2 instead of 1, error 4 instead of 3 (the last one is the high half of its
+ * number). slot_crcs has 16 values instead of 4. Both widths are read here: a
+ * house has both kinds of lamp while it is being updated.
  *
  * On a light still running STOCK firmware these controls do nothing at all -
  * the stock app ignores these datapoint ids - so one definition safely covers
@@ -192,6 +229,7 @@ const DP = {
     CUE_SAVE: 0x7e, CUE_RECALL: 0x7f, CUE_SLOTS: 0x80,   // build 43: stored shows
     STROBE: 0x81, DIMMER: 0x82, SEED: 0x83, CUE_CRC: 0x84, SLOT_CRCS: 0x85,   // build 45
     POSITION: 0x86, COLOR_FADE: 0x87, STYLE: 0x88, ERROR: 0x89,
+    CUE_LOAD16: 0x8a, CUE_ERASE: 0x8b,                   // build 50
 };
 
 const HUE_FOLLOW = 360;      // wire value meaning "follow the fixture's colour"
@@ -200,14 +238,25 @@ const INDEX_NONE = 255;
 const TAKEOVER = ['release', 'hold'];   // index IS the wire value
 const CUE_RUN = ['stop', 'run', 'loop', 'join', 'join_loop']; // index IS the wire value; the last two: build 45
 const STYLE = ['normal', 'keep_color', 'bright', 'keep_color_bright']; // index IS the wire value (two bits)
-const CUE_MAX = 64;
+const CUE_MAX = 900;         // entries in one list, from build 50
+const CUE_MAX_48 = 64;       // builds 45 to 48
 const CUE_MAX_44 = 32;       // up to build 44
 const CUE_SET = 0xfe;        // second kind of cue entry, build 45: set one datapoint
 const CUE_DRAW = 0xfd;       // third kind, build 45: some lamps of a range strobe
+const CUE_CLOCK = 0xfc;      // fourth kind, build 50: the clock starts again here, or the show goes on with a stored list
+const CLOCK_ZERO = 0;
+const CLOCK_NEXT = 1;
 const CUE_WIRE_LEN = 9;
 const CUE_PER_FRAME = 7;     // 7 * 9 + 1 = 64 raw + 4 dp header + 2 seq = 70 bytes: inside one unfragmented frame (build 43: was 6)
-const CUE_SLOTS_MAX = 4;     // flash slots for stored shows on the chip (build 43)
+const CUE_SLOTS = 16;        // flash slots for stored shows on the chip, from build 50
+const CUE_SLOTS_48 = 4;      // builds 43 to 48
+const T_WIRE_MAX = 65535;    // ms that the two bytes of an entry's time can say
+const SHOW_MAX = 86400000;   // ms, a day: the latest an entry can come, or a show be joined at (build 50)
 const FRAME_MAX = 76;        // bytes of Tuya payload that still fit one group broadcast
+
+const cueMax = (build) => (build < 45 ? CUE_MAX_44 : build < 50 ? CUE_MAX_48 : CUE_MAX);
+const lastSlot = (build) => (build < 50 ? CUE_SLOTS_48 : CUE_SLOTS) - 1;
+const lastMoment = (build) => (build < 50 ? T_WIRE_MAX : SHOW_MAX);
 
 // --- value helpers -------------------------------------------------------
 
@@ -217,6 +266,15 @@ const num = (key, value, lo, hi) => {
         throw new Error(`${key} must be an integer ${lo}-${hi}, got '${value}'`);
     }
     return n;
+};
+
+// Number() makes 0 of '', null and [], and slot 0 is the show that comes back at
+// power-up: what empties a slot or goes on to one has to name it.
+const slotNumber = (key, value) => {
+    if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) {
+        throw new Error(`${key} must be an integer 0-${CUE_SLOTS - 1}, got '${value}'`);
+    }
+    return num(key, value, 0, CUE_SLOTS - 1);
 };
 
 const effectIndex = (value) => {
@@ -320,13 +378,14 @@ const CUE_FIELDS = {
     // Build 43: stored shows. Save needs a complete uploaded list on the chip;
     // recall replaces the chip's list with a stored one (and stops a running list).
     cue_save: (v) => {
-        const n = num('cue_save', v, 0, CUE_SLOTS_MAX - 1);
+        const n = num('cue_save', v, 0, CUE_SLOTS - 1);
         return [dpU8(DP.CUE_SAVE, n), {}];
     },
     cue_recall: (v) => {
-        const n = num('cue_recall', v, 0, CUE_SLOTS_MAX - 1);
+        const n = num('cue_recall', v, 0, CUE_SLOTS - 1);
         return [dpU8(DP.CUE_RECALL, n), {}];
     },
+    cue_erase: (v) => [dpU8(DP.CUE_ERASE, slotNumber('cue_erase', v)), {}],   // build 50
     // Build 45.
     strobe: (v) => {
         const s = typeof v === 'object' && v !== null ? v : {ms: v};
@@ -345,8 +404,8 @@ const CUE_FIELDS = {
         return [dpU32(DP.SEED, n), {}];
     },
     position: (v) => {
-        const n = num('position', v, 0, 65535);
-        return [dpU16(DP.POSITION, n), {}];
+        const n = num('position', v, 0, SHOW_MAX);
+        return [n > T_WIRE_MAX ? dpU32(DP.POSITION, n) : dpU16(DP.POSITION, n), {}];
     },
     color_fade: (v) => {
         const n = num('color_fade', v, 0, 65535);
@@ -358,20 +417,33 @@ const CUE_FIELDS = {
     },
 };
 
-// Fields a lamp older than build 45 refuses, and with them the whole frame.
+// A lamp refuses a field that is newer than its build, or a value that is, and
+// with it the whole frame. The build it takes; 0 = any.
 const FIELDS_45 = ['strobe', 'dimmer', 'seed', 'position', 'color_fade', 'style'];
-const fieldNeeds45 = (field, value) => FIELDS_45.includes(field) ||
-    (field === 'cue_run' && enumIndex('cue_run', CUE_RUN, value) > CUE_RUN.indexOf('loop'));
+const fieldBuild = (field, value) => {
+    if (field === 'cue_erase') return 50;
+    if (field === 'position' && Number(value) > T_WIRE_MAX) return 50;
+    if ((field === 'cue_save' || field === 'cue_recall') && Number(value) >= CUE_SLOTS_48) return 50;
+    if (field === 'cue_run') return enumIndex('cue_run', CUE_RUN, value) > CUE_RUN.indexOf('loop') ? 45 : 0;
+    return FIELDS_45.includes(field) ? 45 : 0;
+};
+
+// Refuse what the oldest lamp there does not know. If it knows the field and only
+// not this value of it, the error names the value too.
+const requireField = (entity, field, value, what) => {
+    const build = fieldBuild(field, value);
+    if (build) requireBuild(build, entity, build > fieldBuild(field, 0) ? `${what} ${value}` : what);
+};
 
 // What an entry of a cue list may name besides effect, speed, colour, level and
 // fade: each becomes an entry of its own on the chip, just before them.
 const CUE_ENTRY_SETS = ['phase', 'spread', 'duration', 'takeover', 'density', 'color_fade', 'style', 'strobe'];
 const CUE_ENTRY_PLAIN = ['effect', 'speed', 'hue', 'saturation', 'level', 'fade'];
 
-// bitmap -> "0,2", or "none"
+// bitmap of 8 or 16 bits -> "0,2", or "none"
 const slotsText = (v) => {
     const s = [];
-    for (let i = 0; i < CUE_SLOTS_MAX; i++) if (Number(v) & (1 << i)) s.push(i);
+    for (let i = 0; i < CUE_SLOTS; i++) if (Number(v) & (1 << i)) s.push(i);
     return s.length ? s.join(',') : 'none';
 };
 
@@ -379,9 +451,19 @@ const hex8 = (n) => (n >>> 0).toString(16).padStart(8, '0');
 
 const crcText = (v) => (v ? hex8(v) : 'none');
 
-// Why a lamp refused a frame (MOES_FXE_* in light/moes_fxwire.h).
+// One for each slot, in their order: 4 up to build 48, then 16.
+const crcsText = (v) => {
+    const b = Buffer.from(v);
+    const crcs = [];
+    for (let i = 0; i + 4 <= b.length; i += 4) crcs.push(crcText(b.readUInt32BE(i)));
+    return crcs.join(',');
+};
+
+// Why a lamp refused a frame (MOES_FXE_* in light/moes_fxwire.h). The number that
+// goes with it has a second byte from build 50 on, the high one.
 const errorText = (v) => {
-    const [reason, dp, detail] = v;
+    const [reason, dp, low, high = 0] = v;
+    const detail = low | (high << 8);
     const name = Object.keys(DP).find((k) => DP[k] === dp)?.toLowerCase() ?? `0x${dp.toString(16)}`;
     switch (reason) {
     case 0: return 'none';
@@ -420,7 +502,8 @@ const cueSetBytes = (field, value, t) => {
 
 // Build 45:  t u16 | 0xFD | first u8 | last u8 | min << 4 | max | number u8 | time u8 (100 ms) | speed u8
 // The number tells a draw from the ones before it. Draws of one range count up by
-// themselves; a lamp that was drawn is left out of the next draw of that range.
+// themselves; a lamp that was drawn is left out of the next draw of that range. The
+// number has one byte: after the 256th draw of a range it starts again at 0.
 const cueDrawBytes = (draw, i, t, drawn) => {
     for (const k of Object.keys(draw)) {
         if (!['first', 'last', 'min', 'max', 'count', 'ms', 'speed', 'number'].includes(k)) throw new Error(`cue ${i} draw: unknown field '${k}'`);
@@ -433,36 +516,64 @@ const cueDrawBytes = (draw, i, t, drawn) => {
     const speed = draw.speed === undefined || draw.speed === 'random' ? 0 : num(`cue ${i} draw speed`, draw.speed, 1, 100);
     const range = `${first}-${last}`;
     const number = draw.number === undefined ? drawn[range] ?? 0 : num(`cue ${i} draw number`, draw.number, 0, 255);
-    drawn[range] = number + 1;
+    drawn[range] = (number + 1) & 0xff;
     return [t >> 8, t & 0xff, CUE_DRAW, first, last, (min << 4) | max, number, time, speed];
 };
 
-// The whole list -> wire entries, and whether it takes build 45 to play it.
+// Build 50:  t u16 | 0xFC | what u8 | value u32 | 0
+//   CLOCK_ZERO: the entries behind this one count their t from here. CLOCK_NEXT:
+//   the show goes on with the list in flash slot `value`, which counts from here too.
+const cueClockBytes = (what, value, t) => [t >> 8, t & 0xff, CUE_CLOCK, what, 0, 0, 0, value, 0];
+
+// The whole list -> wire entries, the build it takes to play it, and what for.
 const cueListWire = (list) => {
     const wire = [];
     const drawn = {};
-    let before = 0;
-    let needs45 = false;
+    let before = 0;    // when the entry before this one comes ...
+    let zero = 0;      // ... and when the lamp's clock last started, both from the start of the show
+    let needs = 0;
+    let what = '';
+    const takes = (build, reason) => {
+        if (build > needs) [needs, what] = [build, reason];
+    };
+    const restartClock = (at) => {
+        wire.push(cueClockBytes(CLOCK_ZERO, 0, at - zero));
+        zero = at;
+        takes(50, `light_show_cue_list longer than ${T_WIRE_MAX} ms`);
+    };
     list.forEach((entry, i) => {
         if (typeof entry !== 'object' || entry === null) throw new Error(`cue ${i} must be an object`);
-        const t = num(`cue ${i} t`, entry.t ?? 0, 0, 65535);
-        if (t < before) throw new Error(`light_show_cue_list: entry ${i} (t=${t}) is earlier than entry ${i - 1} (t=${before}); entries must be in time order`);
-        before = t;
+        const at = num(`cue ${i} t`, entry.t ?? 0, 0, SHOW_MAX);
+        if (at < before) throw new Error(`light_show_cue_list: entry ${i} (t=${at}) is earlier than entry ${i - 1} (t=${before}); entries must be in time order`);
         const fields = Object.keys(entry).filter((k) => k !== 't' && entry[k] !== undefined);
         for (const k of fields) {
-            if (k !== 'draw' && !CUE_ENTRY_SETS.includes(k) && !CUE_ENTRY_PLAIN.includes(k)) {
-                throw new Error(`cue ${i}: unknown field '${k}'; one of t, ${[...CUE_ENTRY_PLAIN, ...CUE_ENTRY_SETS, 'draw'].join(', ')}`);
+            if (k !== 'draw' && k !== 'next_slot' && !CUE_ENTRY_SETS.includes(k) && !CUE_ENTRY_PLAIN.includes(k)) {
+                throw new Error(`cue ${i}: unknown field '${k}'; one of t, ${[...CUE_ENTRY_PLAIN, ...CUE_ENTRY_SETS, 'draw', 'next_slot'].join(', ')}`);
             }
         }
+        // Too far from the last start of the clock for the two bytes of t: start it
+        // again with the entry before. If even that one is too far back there is
+        // nothing to start it with, and it goes on in full steps.
+        if (at - zero > T_WIRE_MAX && at - before <= T_WIRE_MAX) restartClock(before);
+        while (at - zero > T_WIRE_MAX) restartClock(zero + T_WIRE_MAX);
+        before = at;
+        const t = at - zero;
         const sets = CUE_ENTRY_SETS.filter((k) => fields.includes(k));
         for (const k of sets) wire.push(cueSetBytes(k, entry[k], t));
         if (entry.draw !== undefined) wire.push(cueDrawBytes(entry.draw, i, t, drawn));
-        if (sets.length || entry.draw !== undefined) needs45 = true;
+        if (sets.length || entry.draw !== undefined) takes(45, 'this light_show_cue_list');
         // An entry with nothing but a time marks the length of a loop.
         if (!fields.length || CUE_ENTRY_PLAIN.some((k) => fields.includes(k))) wire.push(cuePlainBytes(entry, i, t));
+        if (entry.next_slot !== undefined) {
+            if (i < list.length - 1) throw new Error(`cue ${i} next_slot: only the last entry can go on with another list, this one has ${list.length - 1 - i} behind it`);
+            wire.push(cueClockBytes(CLOCK_NEXT, slotNumber(`cue ${i} next_slot`, entry.next_slot), t));
+            takes(50, 'light_show_cue_list with next_slot');
+        }
     });
     if (wire.length > CUE_MAX) throw new Error(`light_show_cue_list makes ${wire.length} entries on the chip; it holds ${CUE_MAX}`);
-    return {wire, needs45: needs45 || wire.length > CUE_MAX_44};
+    if (wire.length > CUE_MAX_48) takes(50, `light_show_cue_list makes ${wire.length} entries on the chip; more than ${CUE_MAX_48}`);
+    if (wire.length > CUE_MAX_44) takes(45, 'this light_show_cue_list');
+    return {wire, needs, what};
 };
 
 // --- toZigbee ------------------------------------------------------------
@@ -475,7 +586,7 @@ const tzLightShow = {
         'light_show_index', 'light_show_spread', 'light_show_level', 'light_show_takeover',
         'light_show_density', 'light_show_duration',
         'light_show_cue', 'light_show_cue_list', 'light_show_cue_run',
-        'light_show_cue_save', 'light_show_cue_recall',
+        'light_show_cue_save', 'light_show_cue_recall', 'light_show_cue_erase',
         'light_show_strobe', 'light_show_dimmer', 'light_show_color_fade', 'light_show_style',
         'light_show_cue_crc', 'light_show_slot_crcs', 'light_show_error',   // to ask for, not to set
     ],
@@ -490,11 +601,14 @@ const tzLightShow = {
                 const pack = CUE_FIELDS[field];
                 if (!pack) throw new Error(`light_show_cue: unknown field '${field}'; one of ${Object.keys(CUE_FIELDS).join(', ')}`);
                 const [dp, st] = pack(raw);
-                if (fieldNeeds45(field, raw)) requireBuild(45, entity, `light_show_cue with ${field}`);
+                requireField(entity, field, raw, `light_show_cue with ${field}`);
                 dpValues.push(dp);
                 state = {...state, ...st};
             }
             if (!dpValues.length) throw new Error('light_show_cue is empty');
+            // A lamp refuses the whole message: nothing says which should come first.
+            const slots = ['cue_save', 'cue_recall', 'cue_erase'].filter((k) => k in value);
+            if (slots.length > 1) throw new Error(`light_show_cue can save, recall or erase, only one of them in a message, got ${slots.join(' and ')}`);
             await send(entity, dpValues);
             return lightShowSetResult(entity, state);
         }
@@ -503,14 +617,17 @@ const tzLightShow = {
             if (!Array.isArray(value) || value.length === 0 || value.length > CUE_MAX) {
                 throw new Error(`light_show_cue_list must be an array of 1-${CUE_MAX} entries`);
             }
-            const {wire: entries, needs45} = cueListWire(value);
-            if (needs45) requireBuild(45, entity, 'this light_show_cue_list');
+            const {wire: entries, needs, what} = cueListWire(value);
+            if (needs) requireBuild(needs, entity, what);
             // Frame 0 starts a new list on the chip (start index 0), the rest
             // append. Sent in order; the chip refuses to run a list with a gap.
+            // A start of one byte counts to 255: a longer list has two in all its
+            // frames (build 50), a shorter one goes out as it always did.
+            const long = entries.length > 255;
             for (let start = 0; start < entries.length; start += CUE_PER_FRAME) {
                 const chunk = entries.slice(start, start + CUE_PER_FRAME);
-                const raw = Buffer.from([start, ...chunk.flat()]);
-                await send(entity, [dpRaw(DP.CUE_LOAD, raw)]);
+                const raw = Buffer.from([...(long ? [start >> 8, start & 0xff] : [start]), ...chunk.flat()]);
+                await send(entity, [dpRaw(long ? DP.CUE_LOAD16 : DP.CUE_LOAD, raw)]);
             }
             return lightShowSetResult(entity, {
                 light_show_cue_count: entries.length,
@@ -521,7 +638,7 @@ const tzLightShow = {
 
         if (key === 'light_show_cue_run') {
             const [dp, state] = CUE_FIELDS.cue_run(value);
-            if (fieldNeeds45('cue_run', value)) requireBuild(45, entity, `light_show_cue_run ${value}`);
+            requireField(entity, 'cue_run', value, key);
             await send(entity, [dp]);
             return lightShowSetResult(entity, state);
         }
@@ -545,14 +662,14 @@ const tzLightShow = {
             light_show_speed: 'speed', light_show_phase: 'phase', light_show_hue: 'hue',
             light_show_saturation: 'saturation', light_show_spread: 'spread', light_show_level: 'level',
             light_show_takeover: 'takeover', light_show_density: 'density', light_show_duration: 'duration',
-            light_show_cue_save: 'cue_save', light_show_cue_recall: 'cue_recall',
+            light_show_cue_save: 'cue_save', light_show_cue_recall: 'cue_recall', light_show_cue_erase: 'cue_erase',
             light_show_strobe: 'strobe', light_show_dimmer: 'dimmer',
             light_show_color_fade: 'color_fade', light_show_style: 'style',
         };
         const field = simple[key];
         if (field) {
             const [dp, state] = CUE_FIELDS[field](value);
-            if (fieldNeeds45(field, value)) requireBuild(45, entity, key);
+            requireField(entity, field, value, key);
             await send(entity, [dp]);
             return lightShowSetResult(entity, state);
         }
@@ -591,7 +708,7 @@ const tuyaDatapoints = [
     [DP.COLOR_FADE, 'light_show_color_fade', asIs],
     [DP.STYLE, 'light_show_style', {from: (v) => STYLE[v] ?? v}],
     [DP.CUE_CRC, 'light_show_cue_crc', {from: (v) => crcText(v)}],
-    [DP.SLOT_CRCS, 'light_show_slot_crcs', {from: (v) => [0, 4, 8, 12].map((i) => crcText(Buffer.from(v).readUInt32BE(i))).join(',')}],
+    [DP.SLOT_CRCS, 'light_show_slot_crcs', {from: (v) => crcsText(v)}],
     [DP.ERROR, 'light_show_error', {from: (v) => errorText(v)}],
 ];
 
@@ -792,10 +909,13 @@ const cueFeatures = (build) => [
     exposes.enum('takeover', ea.SET, TAKEOVER),
     exposes.numeric('density', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'),
     exposes.enum('cue_run', ea.SET, cueRunValues(build)),
-    exposes.numeric('cue_save', ea.SET).withValueMin(0).withValueMax(CUE_SLOTS_MAX - 1).withDescription('Store the chip\'s complete cue list in flash slot 0-3.'),
-    exposes.numeric('cue_recall', ea.SET).withValueMin(0).withValueMax(CUE_SLOTS_MAX - 1).withDescription('Load flash slot 0-3 into the cue list; with cue_run in the same frame, recall and start a stored show together.'),
+    exposes.numeric('cue_save', ea.SET).withValueMin(0).withValueMax(lastSlot(build)).withDescription(`Store the chip's complete cue list in flash slot 0-${lastSlot(build)}.`),
+    exposes.numeric('cue_recall', ea.SET).withValueMin(0).withValueMax(lastSlot(build)).withDescription(`Load flash slot 0-${lastSlot(build)} into the cue list; with cue_run in the same frame, recall and start a stored show together.`),
+    ...(build < 50 ? [] : [
+        exposes.numeric('cue_erase', ea.SET).withValueMin(0).withValueMax(lastSlot(build)).withDescription('Empty this flash slot. Not together with cue_save or cue_recall.'),
+    ]),
     ...(build < 45 ? [] : [
-        exposes.numeric('position', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms').withDescription('With cue_run: start this far into the list.'),
+        exposes.numeric('position', ea.SET).withValueMin(0).withValueMax(lastMoment(build)).withUnit('ms').withDescription('With cue_run: start this far into the list.'),
         exposes.numeric('seed', ea.SET).withValueMin(0).withValueMax(0xffffffff).withDescription('With cue_run: what the draws of the list are made from. The same for every lamp, a new one for every run.'),
         exposes.numeric('dimmer', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'),
         exposes.numeric('color_fade', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms'),
@@ -812,21 +932,27 @@ const strobeFeatures = (e) => e
 
 const cueListEntry = (build) => {
     const e = exposes.composite('cue', 'cue', ea.SET)
-    .withFeature(exposes.numeric('t', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms').withDescription('Time from the start of the sequence. Entries must be in time order; in loop mode the last entry\'s t is the loop length.'))
+    .withFeature(exposes.numeric('t', ea.SET).withValueMin(0).withValueMax(lastMoment(build)).withUnit('ms').withDescription('Time from the start of the sequence. Entries must be in time order; in loop mode the last entry\'s t is the loop length.'))
     .withFeature(exposes.enum('effect', ea.SET, EFFECTS).withDescription('Omit to keep the running effect; "stop" releases the output but the sequence carries on.'))
     .withFeature(exposes.numeric('speed', ea.SET).withValueMin(1).withValueMax(100))
     .withFeature(exposes.numeric('hue', ea.SET).withValueMin(0).withValueMax(360).withUnit('°'))
     .withFeature(exposes.numeric('saturation', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'))
     .withFeature(exposes.numeric('level', ea.SET).withValueMin(0).withValueMax(254))
     .withFeature(exposes.numeric('fade', ea.SET).withValueMin(0).withValueMax(25500).withUnit('ms').withDescription('Ramp the level over this long (100 ms steps).'));
-    return build < 45 ? e : e
-        .withFeature(exposes.numeric('phase', ea.SET).withValueMin(0).withValueMax(359).withUnit('°'))
+    if (build >= 45) {
+        e.withFeature(exposes.numeric('phase', ea.SET).withValueMin(0).withValueMax(359).withUnit('°'))
         .withFeature(exposes.numeric('spread', ea.SET).withValueMin(0).withValueMax(359).withUnit('°'))
         .withFeature(exposes.numeric('duration', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms'))
         .withFeature(exposes.enum('takeover', ea.SET, TAKEOVER))
         .withFeature(exposes.numeric('density', ea.SET).withValueMin(0).withValueMax(100).withUnit('%'))
         .withFeature(exposes.numeric('color_fade', ea.SET).withValueMin(0).withValueMax(65535).withUnit('ms'))
         .withFeature(exposes.enum('style', ea.SET, STYLE));
+    }
+    if (build >= 50) {
+        e.withFeature(exposes.numeric('next_slot', ea.SET).withValueMin(0).withValueMax(lastSlot(build))
+            .withDescription('Last entry only: the show goes on with the list in this flash slot.'));
+    }
+    return e;
 };
 
 const definition = {...builtin};
@@ -923,7 +1049,7 @@ Object.assign(definition, {
             .withFeatures(cueFeatures(buildNumber(device))),
         exposes.list('light_show_cue_list', ea.SET, cueListEntry(buildNumber(device)))
             .withDescription(
-                `Upload a sequence of up to ${buildNumber(device) < 45 ? CUE_MAX_44 : CUE_MAX} timed entries to the chip (7 per frame, so 32 entries cost 5 frames - do it before the show). ` +
+                `Upload a sequence of up to ${cueMax(buildNumber(device))} timed entries to the chip (7 per frame, so 32 entries cost 5 frames - do it before the show). ` +
                 'Then light_show_cue_run "run" plays the whole thing at 50 fps locally: one frame for the show. ' +
                 'Omitted fields keep their value; effect "stop" releases the output while the sequence continues. ' +
                 'Held in RAM until light_show_cue_save stores it in a flash slot (build 43): stored shows survive power cuts, slot 0 comes back by itself at power-up, ' +
@@ -933,10 +1059,10 @@ Object.assign(definition, {
                 (buildNumber(device) < 45 ? '' : ' "join" and "join_loop" do the same on a lamp that is not running its list, and nothing on one that is.')),
         exposes.numeric('light_show_cue_count', ea.STATE)
             .withDescription('Entries the chip holds (device report).'),
-        exposes.numeric('light_show_cue_save', ea.SET).withValueMin(0).withValueMax(CUE_SLOTS_MAX - 1)
-            .withDescription('Build 43. Store the uploaded, complete cue list in flash slot 0-3 on the chip. Survives power cuts; slot 0 is reloaded at power-up.'),
-        exposes.numeric('light_show_cue_recall', ea.SET).withValueMin(0).withValueMax(CUE_SLOTS_MAX - 1)
-            .withDescription('Build 43. Load a stored show from flash slot 0-3 into the cue list, replacing it. In a light_show_cue frame with cue_run, one broadcast recalls and starts a stored show on a whole group.'),
+        exposes.numeric('light_show_cue_save', ea.SET).withValueMin(0).withValueMax(lastSlot(buildNumber(device)))
+            .withDescription(`Build 43. Store the uploaded, complete cue list in flash slot 0-${lastSlot(buildNumber(device))} on the chip. Survives power cuts; slot 0 is reloaded at power-up.`),
+        exposes.numeric('light_show_cue_recall', ea.SET).withValueMin(0).withValueMax(lastSlot(buildNumber(device)))
+            .withDescription(`Build 43. Load a stored show from flash slot 0-${lastSlot(buildNumber(device))} into the cue list, replacing it. In a light_show_cue frame with cue_run, one broadcast recalls and starts a stored show on a whole group.`),
         exposes.text('light_show_cue_slots', ea.STATE)
             .withDescription('Flash slots holding a stored show (device report), e.g. "0,2".'),
         ...(buildNumber(device) < 45 ? [] : [
@@ -951,7 +1077,7 @@ Object.assign(definition, {
             exposes.text('light_show_cue_crc', ea.STATE_GET).withCategory('diagnostic')
                 .withDescription('CRC-32 of the loaded cue list, "none" without a complete one (device report).'),
             exposes.text('light_show_slot_crcs', ea.STATE_GET).withCategory('diagnostic')
-                .withDescription('The same for the four stored shows.'),
+                .withDescription(buildNumber(device) < 50 ? 'The same for the four stored shows.' : 'The same for the stored shows, in the order of their slots.'),
             exposes.text('light_show_error', ea.STATE_GET).withCategory('diagnostic')
                 .withDescription('Why the lamp refused the last message, "none" if it did not. A lamp never answers a group: ask it with /get.'),
         ]),

@@ -19,6 +19,7 @@ tests are skipped with a message, not failed.
 |---|---|
 | `test_light.py` | is the light what the lamp says it is? on, off, fades, colours, scenes, timers, blinking |
 | `test_show.py` | light shows: lists, draws, strobes, joining late, stored shows |
+| `test_bigshow.py` | 900 steps, sixteen slots, shows longer than a minute and over several lists; storing, moving and emptying with the power cut at every moment; updates that lie next to the shows |
 | `test_agree.py` | shows and commands mixed at random: do the LEDs and the reported state agree in the end? `AGREE_RUNS=20000` for more |
 | `test_power.py` | power cuts at every single flash operation, quick power cycles, the reset gesture |
 | `test_ota.py` | updates against a pretend hub: lost, late, repeated and wrong blocks, power cuts, bad images |

@@ -186,6 +186,38 @@ present library: it cannot show that another one behaves alike.
 `restartDue()` is there because a whole house of lamps runs this code and loses the hub
 at the same second.
 
+## 9. The stored shows lie behind the update — `light/moes_shows.c`
+
+Build 50 keeps sixteen light shows in flash at `0xB6000`-`0xD8000`. That is the end of
+the area an update is received into:
+
+| from | to | what |
+|---|---|---|
+| `0x08000` | `0x70000` | the running program |
+| `0x70000` | `0xB6000` | an incoming update, erased for as many sectors as the file has |
+| `0xB6000` | `0xD8000` | 17 places of 8 KB for shows, one more than there are slots |
+| `0xD8000` | `0xEE000` | settings and network |
+
+It works because the update receiver erases only what the file needs and the stock
+bootloader copies by the length in the image. Two things follow:
+
+* **An image may have at most `0x46000` bytes with its 62-byte container, 286,658 on
+  its own.** A bigger one installs all the same, but writes over the shows of every
+  lamp. `tools/verify_artifact.py` refuses to build it. If the firmware ever needs
+  the room, move `MOES_SHOWS_START` up and give up slots, in the same change.
+* **Going back to build 48 or older empties the slots.** Those builds look for shows
+  among the settings, where build 50 has removed them. Everything else is kept.
+
+**Why this one is dangerous:** it is the only code besides the updater that erases and
+programs flash by address. Every address comes from `showAt()`, and compile-time checks
+tie its range to the settings' start. Keep it that way. A wrong constant here ends in
+the settings, which hold the network, or in the program.
+
+**On the bench after any change to it, to `MOES_NV_BASE_ADDRESS` or to the updater:**
+all sixteen slots full, an update over the air, the checksums of all sixteen compared.
+The host tests cut the power at every single flash operation, but their flash is an
+array in a PC.
+
 ## The rule that underpins all of these
 
 **A successful ZCL command or attribute readback does not prove LED output, and

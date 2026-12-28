@@ -141,6 +141,10 @@ the exact bug that made the upstream project's firmware a one-way trip
 
 Changing `NV_BASE_ADDRESS` silently changes the OTA bank. They are coupled.
 
+From build 50 the bank ends at `0xB6000`, not at the settings: the stored light
+shows have the rest of it (`light/moes_shows.h`, DANGER_ZONES.md #9). An image
+with its container may have `0x46000` bytes; build 50 has 230 KB of those 286.
+
 ### 1.3 Never write to, or erase, 0x0F8000 / 0x0FB000 / the bootloader
 
 * `0x000000–0x008000` — stock Tuya bootloader. **Keep it.** It is what makes

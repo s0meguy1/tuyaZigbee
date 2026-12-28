@@ -1087,7 +1087,6 @@ void lightFx_report(moes_fxReport_t *out)
 {
 	out->effect = g_moesFx.effect;
 	out->speed = g_moesFx.speed;
-	out->phase = g_moesFx.phase;
 	out->hue = g_moesFx.hue;
 	out->sat = g_moesFx.sat;
 	out->index = g_moesFx.index;
@@ -1098,12 +1097,13 @@ void lightFx_report(moes_fxReport_t *out)
 	out->density = g_moesFx.density;
 	out->cueRun = g_moesFx.cueRun;
 	out->cueCount = g_moesFx.cueCount;
+	out->cueSlots = fxCueSlots;
 }
 
 void lightFx_report2(moes_fxReport2_t *out)
 {
 	out->cueCrc = fxListComplete() ? fxListCrc() : 0;
-	out->cueSlots = fxCueSlots;
+	out->phase = g_moesFx.phase;
 	out->dimmer = g_moesFx.dimmer;
 	out->style = g_moesFx.style;
 	out->colourFade = g_moesFx.colourFade;

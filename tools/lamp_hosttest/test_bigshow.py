@@ -723,6 +723,18 @@ class Reports(Case):
                                     0x87, 0x88, ERROR, CUE_SLOTS, SLOT_CRCS})
         self.assertEqual((got[CUE_COUNT], got[CUE_SLOTS], got[ERROR], got[INDEX]), (MOST, 0x8000, bytes([NONE, 0, 0, 0]), 200))
 
+    def test_every_answer_says_which_slots_are_full(self):
+        """The house writes a setting and takes the answer for proof that the show it is about to start is there."""
+        lamp = ready()
+        store(lamp, 2, some(5))
+        lamp.run(1500)
+        since = lamp.now
+        lamp.tuya(val(SPEED, 77))
+        lamp.run(1500)
+        got = reports(lamp, since)
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0][SPEED], got[0][CUE_SLOTS], got[0][CUE_COUNT]), (77, 1 << 2, 5))
+
     def test_the_third_comes_when_a_slot_changes(self):
         lamp = ready()
         upload(lamp, some(5))

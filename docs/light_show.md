@@ -1,4 +1,4 @@
-# The light-show engine, builds 36 to 48
+# The light-show engine, builds 36 to 50
 
 The on-device engine behind `light_show*` in zigbee2mqtt. This is the reference
 for anyone writing a show against it; the consumer-side summary lives on the
@@ -6,12 +6,30 @@ Home Assistant host (`MOES_CUSTOM_FIRMWARE_CAPABILITIES_READ_FIRST.md`), the
 wire format in `light/moes_fxwire.h`, the renderers in `light/light_effects.c`.
 
 Build 36 introduced most of it, build 43 the shows stored in flash, build 45 the
-part marked "build 45". It was written against the first real show
+part marked "build 45", build 50 long shows. It was written against the first real show
 (`script.self_destruct_sequence` v3, 19 fixtures, 2026-09-02) and its wish
 list. That show needed 36 group frames and 19 unicasts on a transport measured
 at ~1.55 group frames per second, and half its design effort went into spacing
 frames. The point of this build is that the same show is one upload and one
 trigger.
+
+## New in build 50: long shows
+
+| what | up to build 48 | build 50 |
+|---|---|---|
+| steps in one list | 64 | **900** |
+| shows stored in the lamp | 4 | **16**, each of up to 900 steps |
+| how long a list can last | 65.5 s | as long as you like (every 65.5 s costs one step) |
+| more than one list | the hub starts each | a list **goes on to the next by itself**: `next_slot` |
+| emptying a slot | not possible | `light_show_cue_erase` |
+
+Nothing old changes: lists, settings and messages of build 48 play the same, bit for
+bit, and an update takes the four stored shows along. What is new is refused by an
+older lamp, and the converter does not send it to a group that has one in it.
+
+16 slots of 900 steps are 14,400 steps in every lamp; the busiest show written so far
+takes about 90. For orientation: a list with ten changes a second is full after a
+minute and a half, one with a change every two seconds after half an hour.
 
 ## New in build 45
 
@@ -191,7 +209,7 @@ bytes, the converter refuses anything larger.
 
 ## Cue list
 
-Up to 64 entries (32 before build 45) of `{t, effect, speed, hue, saturation,
+Up to 900 entries (64 before build 50, 32 before build 45) of `{t, effect, speed, hue, saturation,
 level, fade}`; `t` in ms from the start, entries in time order, omitted fields
 keep their value, `effect: stop` releases the output while the sequence
 continues. Uploaded seven per frame (`light_show_cue_list`, so 32 entries is five
@@ -207,8 +225,44 @@ RAM until it is **stored** (below).
 From build 45 an entry may also carry `phase`, `spread`, `duration`, `takeover`,
 `density`, `color_fade`, `style` and `strobe` (`{"ms", "speed"?, "level"?}` or
 just the ms). On the chip each of those is an entry of its own, placed right
-before the plain one at the same `t`, so it counts towards the 64;
+before the plain one at the same `t`, so it counts towards the 900;
 `light_show_cue_count` is the number of entries on the chip.
+
+### Longer than 65 seconds (build 50)
+
+`t` may be anything up to a day. On the wire it has two bytes, 65.5 s, so the
+converter puts in an entry that starts the lamp's clock again wherever one is
+needed, and counts the rest from there. You write the time from the start of the
+show, always. Those entries count towards the 900 and are part of
+`light_show_cue_count` and the checksum.
+
+900 entries are 129 messages. To one lamp they take about three seconds; to a group,
+with the hub's usual pace for groups, a minute and a half. Send them ahead of the
+show, save them, and compare the checksum. A lamp needs about 150 ms to store 900
+entries and answers nothing in that time.
+
+### One list after the other (build 50)
+
+```json
+{"light_show_cue_list": [
+  {"t": 0, "effect": "solid", "hue": 0, "saturation": 100, "level": 254},
+  {"t": 90000, "next_slot": 5}
+]}
+```
+At 90 s the lamp loads the list in slot 5 and plays it, its times counted from
+there. Only the last entry can have a `next_slot`. No message is needed, so all
+lamps of a room do it in the same fiftieth of a second, whatever the radio does.
+Everything the show has set goes with it: dimmer, takeover, seed, colour, fades.
+
+* **`loop`** repeats the list that ends, so an intro can go on to a loop:
+  slot 0 plays once, goes on to slot 1, and slot 1 goes round and round. Lists that
+  go on to each other in a circle go round all of them, with `run` as well.
+* **If the slot is empty the show ends there** and the lamp goes back to its own
+  light. `light_show_error` says `slot 5 is empty`.
+* **`position`** may lie in a later list, up to a day in: the lamp works its way
+  there through all of them before it shows anything.
+* The draws of the next list count from 0 again. Give its first draw a `number`, or
+  it picks the same lamps as the list before.
 
 ### Draws: the lamps pick for themselves (build 45)
 
@@ -249,15 +303,16 @@ start, this brings in any lamp that missed the first message.
 ### Did it arrive? (build 45)
 
 `light_show_cue_crc` is a checksum over the loaded list, `none` while a part of
-it is missing, and `light_show_slot_crcs` the same for the four stored ones
-(`"b34c2990,none,none,none"`). It is a plain CRC-32 over the entries as they are
+it is missing, and `light_show_slot_crcs` the same for the stored ones
+(`"b34c2990,none,none,none"`, from build 50 sixteen of them). It is a plain CRC-32 over the entries as they are
 sent, so two lamps with the same show report the same value and a script can
 compare one lamp with the next instead of counting entries.
 
 ## Stored shows (build 43)
 
-The chip has four flash slots for shows. `light_show_cue_save: n` (0-3) stores
-the complete uploaded list in slot `n`; it survives power cuts and reboots.
+The chip has sixteen flash slots for shows, 0 to 15 (four before build 50).
+`light_show_cue_save: n` stores the complete uploaded list in slot `n`; it survives
+power cuts, reboots and updates.
 `light_show_cue_recall: n` loads slot `n` back into the cue list, replacing
 whatever is there and stopping a running list. **Slot 0 is the default show:
 it is reloaded into the cue list at power-up**, so after a power cut
@@ -275,9 +330,16 @@ five broadcasts for a whole group - verify each member's `light_show_cue_crc`
 with a `/get` afterwards), and every performance after that is one frame. `save`
 and `recall` in the same frame are rejected, as is a save of an incomplete list
 or a recall of an empty slot; the report carries `light_show_cue_slots` (e.g.
-`"0,2"`) so a `/get` shows what each fixture holds. A record takes 289 bytes of
-the app's settings store, one with more than 32 entries 577; a show is written
-once when saved, never per run. Build 44 can still read the short ones.
+`"0,2"`) so a `/get` shows what each fixture holds. `light_show_cue_erase: n`
+(build 50) empties a slot; it can not go into one message with a save or a recall.
+
+A show is written once when it is saved, never per run. The new one is complete and
+read back before the old one goes, so a power cut at any moment leaves the old show
+or the new one. The slots take turns with seventeen places in the flash, so saving
+over and over wears all of them out evenly: together they are good for well over a
+million saves. Up to build 48 the shows were kept among the lamp's settings; build 50
+moves them to their new place the first time it starts. **Going back to an older
+build empties the slots** (DANGER_ZONES.md #9).
 
 The ceiling half of the self-destruct show, as a cue list (P1 = 23.19 s,
 det_lead folded into the trigger's `delay`):
@@ -320,8 +382,9 @@ published state is what was asked for, exactly as before.
 zigbee2mqtt/<device>/get  {"light_show": ""}
 ```
 answers with all of it, including `light_show_cue_count`. From build 45 the
-answer comes in two messages, the second with the checksums and the per-show
-settings.
+answer comes in two messages, the second with the checksum of the loaded list and the
+per-show settings; from build 50 in three, the third with the checksums of the stored
+shows. So wait for the last of them: until then zigbee2mqtt shows what it remembers.
 
 **When a frame is refused** (build 45) the lamp says why, in `light_show_error`,
 if the frame was addressed to it alone. Nothing in a refused frame is applied.

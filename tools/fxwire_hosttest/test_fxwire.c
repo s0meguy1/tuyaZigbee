@@ -240,22 +240,21 @@ int main(void)
 	printf("=== report encodes every field and decodes with the same table ===\n");
 	{
 		unsigned char buf[MOES_FX_REPORT_MAX_LEN];
-		moes_fxReport_t st0 = { 12, 80, 90, MOES_FX_HUE_FOLLOW, 100, 7, 19, 254, 1, 5000, 35, 2, 900 };
+		moes_fxReport_t st0 = { 12, 80, MOES_FX_HUE_FOLLOW, 100, 7, 19, 254, 1, 5000, 35, 2, 900, 0x8005 };
 		moes_fxFrame_t back;
 		unsigned int n = moes_fxWireReportBuild(buf, sizeof buf, 0x1234, &st0);
-		const unsigned int only = 4u + 2u;   /* cue_count, the one datapoint in it that nobody may write */
+		const unsigned int only = 2u * (4u + 2u);   /* cue_count and cue_slots, the two in it that nobody may write */
 
 		printf("  full report = %u bytes\n", n);
 		check("report builds", n > 0);
 		check("report fits an unfragmented unicast (<= 80 bytes of ZCL payload)", n <= 80);
 		check("seq is first, big-endian", buf[0] == 0x12 && buf[1] == 0x34);
-		/* Everything but the last one is a datapoint the parser knows, so the
+		/* Everything but the last two is a datapoint the parser knows, so the
 		 * report must parse back through the same code path with the same values. */
 		st = moes_fxWireParse(buf, n - only, EF_MAX, &back, cueFn, NULL, &err);
 		check("report parses back", st == MOES_FXW_OK);
 		check("effect round-trips", back.effect == 12);
 		check("speed round-trips", back.speed == 80);
-		check("phase round-trips", back.phase == 90);
 		check("follow hue reports as 360 and parses back as follow", back.hue == MOES_FX_HUE_FOLLOW);
 		check("index round-trips", back.index == 7);
 		check("spread round-trips", back.spread == 19);
@@ -264,8 +263,10 @@ int main(void)
 		check("duration round-trips", back.duration == 5000);
 		check("density round-trips", back.density == 35);
 		check("cue_run round-trips", back.cueRun == 2);
-		check("cue_count is the last datapoint, two bytes since build 50",
-			  buf[n - 6] == MOES_DP_CUE_COUNT && buf[n - 4] == 0 && buf[n - 3] == 2 && ((buf[n - 2] << 8) | buf[n - 1]) == 900);
+		check("cue_count, two bytes since build 50",
+			  buf[n - 12] == MOES_DP_CUE_COUNT && buf[n - 10] == 0 && buf[n - 9] == 2 && ((buf[n - 8] << 8) | buf[n - 7]) == 900);
+		check("and cue_slots, the same", buf[n - 6] == MOES_DP_CUE_SLOTS && buf[n - 5] == MOES_DPT_BITMAP &&
+			  buf[n - 4] == 0 && buf[n - 3] == 2 && ((buf[n - 2] << 8) | buf[n - 1]) == 0x8005);
 		check("too small a buffer yields 0, never a truncated report", moes_fxWireReportBuild(buf, 40, 0, &st0) == 0);
 		st0.hue = 220;
 		n = moes_fxWireReportBuild(buf, sizeof buf, 1, &st0);
@@ -456,7 +457,7 @@ int main(void)
 
 	printf("=== build 45: checksum and the second report; build 50: the third ===\n");
 	{
-		moes_fxReport2_t r = { 0x01020304u, 0x8005u, 1500, 20, 3, { MOES_FXE_INCOMPLETE, 0, 700 } };
+		moes_fxReport2_t r = { 0x01020304u, 90, 1500, 20, 3, { MOES_FXE_INCOMPLETE, 0, 700 } };
 		static const unsigned int crcs[MOES_FX_CUE_SLOTS] = { 0x11121314u, 0, 0x31323334u, [15] = 0xF1F2F3F4u };
 		static const unsigned char want[] = {
 			0x12, 0x34,
@@ -465,7 +466,7 @@ int main(void)
 			MOES_DP_COLOUR_FADE, 2, 0, 2, 0x05, 0xDC,
 			MOES_DP_STYLE, 5, 0, 1, 3,
 			MOES_DP_ERROR, 0, 0, 4, MOES_FXE_INCOMPLETE, 0, 700 & 255, 700 >> 8,
-			MOES_DP_CUE_SLOTS, 5, 0, 2, 0x80, 0x05,
+			MOES_DP_PHASE, 2, 0, 2, 0, 90,
 		};
 		static const unsigned char want3[2 + 4 + 64] = {
 			0x12, 0x35,

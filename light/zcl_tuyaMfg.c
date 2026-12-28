@@ -242,7 +242,7 @@ static status_t tuyaFx_frame(zclIncoming_t *pInMsg, bool unicast)
 {
 	/* What the second and the third report say of it. */
 	const u32 inReport2 = MOES_FXF_DIMMER | MOES_FXF_STYLE | MOES_FXF_COLOUR_FADE | MOES_FXF_CUE_SAVE | MOES_FXF_CUE_RECALL |
-						  MOES_FXF_CUE_ERASE;
+						  MOES_FXF_PHASE;
 	const u32 inReport3 = MOES_FXF_CUE_SAVE | MOES_FXF_CUE_ERASE;
 	moes_fxFrame_t f;
 	moes_fxError_t err;

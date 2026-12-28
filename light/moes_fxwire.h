@@ -344,7 +344,6 @@ unsigned int moes_fxCrc32(const unsigned char *p, unsigned int n);
 typedef struct {
 	unsigned char  effect;
 	unsigned char  speed;
-	unsigned short phase;
 	unsigned short hue;       /* MOES_FX_HUE_FOLLOW reports as 360 */
 	unsigned char  sat;
 	unsigned char  index;
@@ -355,6 +354,7 @@ typedef struct {
 	unsigned char  density;
 	unsigned char  cueRun;
 	unsigned short cueCount;
+	unsigned short cueSlots;  /* bit n = flash slot n holds a show */
 } moes_fxReport_t;
 
 /* Worst-case encoded size of moes_fxWireReportBuild(). */
@@ -369,7 +369,7 @@ unsigned int moes_fxWireReportBuild(unsigned char *buf, unsigned int cap,
 /* Build 45: what did not fit into the first report. */
 typedef struct {
 	unsigned int   cueCrc;                      /* 0 = no complete list */
-	unsigned short cueSlots;                    /* bit n = flash slot n holds a show */
+	unsigned short phase;                       /* in the first one up to build 48 */
 	unsigned short colourFade;
 	unsigned char  dimmer;
 	unsigned char  style;
