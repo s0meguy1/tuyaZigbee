@@ -130,14 +130,16 @@ class Store(Case):
                 self.assertEqual((ask(lamp)[CUE_CRC], ask(lamp)[CUE_COUNT]), (crcs[slot], MOST))
             lamp.cycle(2500)
             self.assertEqual(ask(lamp)[CUE_CRC], crcs[0], "slot 0 comes back by itself")
-        # and each of them can be replaced, over and over
-        for turn in range(40):
-            slot = (turn * 5) % SLOTS
+        # and each of them can be replaced, over and over, without a scratch on the others
+        rng = random.Random(4)
+        for turn in range(60):
+            slot = rng.randrange(SLOTS)
             shows[slot] = some(1 + (turn * 97) % MOST, 100 + turn)
             store(lamp, slot, shows[slot])
-        self.assertEqual(slot_crcs(lamp), [crc(s) for s in shows])
-        lamp.cycle(2500)
-        self.assertEqual((slot_crcs(lamp), ask(lamp)[INDEX]), ([crc(s) for s in shows], 3))
+            if turn % 6 == 5:
+                self.assertEqual(slot_crcs(lamp), [crc(s) for s in shows])
+                lamp.cycle(2500)                          # now it reads them all again
+                self.assertEqual((slot_crcs(lamp), ask(lamp)[INDEX]), ([crc(s) for s in shows], 3))
 
     def test_every_length_that_could_matter(self):
         lamp = ready()
@@ -415,7 +417,9 @@ class PowerCut(Case):
         emptied: the new one or nothing, never the old one."""
         lamp = ready()
         old, new = some(30, 1), some(40, 2)
-        store(lamp, 6, old)
+        for turn in range(PLACES - 1):
+            store(lamp, 6, some(3, turn))
+        store(lamp, 6, old)                              # in the last place, so the new one lies before it and is met first
         lamp.power_off()
         flash = lamp.flash
 
@@ -434,7 +438,7 @@ class PowerCut(Case):
         whole = save(-1)[0]
         both = save(whole - 1)[1]                        # the last thing it does is to mark the old one
         places = [both[a:a + 24] for a in range(STORE, SETTINGS, PLACE) if both[a:a + 4] == b"SHOW"]
-        self.assertEqual([p[20:] for p in places], [b"\xff" * 4] * 2, "both are there")
+        self.assertEqual([p[20:] for p in places if p[20:] != bytes(4)], [b"\xff" * 4] * 2, "both are there")
         for ops in range(0, 6):
             lamp = Lamp(both)
             lamp.power_on()
@@ -848,6 +852,10 @@ class Anything(Case):
                 lamp.run(rng.randrange(900))
             self.assertEqual({i: c for i, c in enumerate(slot_crcs(lamp)) if c}, stored, "run %d" % run)
             lamp.tuya(enum(EFFECT, STEADY), group=9)
+            if run % 3 == 0:
+                lamp.cycle(4000)
+                idle = lamp.state.timers
+                self.assertEqual({i: c for i, c in enumerate(slot_crcs(lamp)) if c}, stored, "run %d, after a power cut" % run)
             lamp.on()
             lamp.ct(300)
             lamp.level(200)
