@@ -312,6 +312,28 @@ class FromBuild48(Case):
         lamp.cycle(2500)
         self.check(lamp, [0, 0, crc(some(40, 1)), 0])
 
+    def test_a_second_copy_does_not_come_back(self):
+        """An old build that lost its power right after it had written a show over another left both."""
+        lamp = ready(index=11, level=123, mireds=222)
+        lamp.run(2000)
+        for seed in (1, 2):
+            before = lamp.flash_now()
+            data = bytes([41]) + b"".join(some(41, seed)) + bytes(9 * 23)
+            self.assertEqual(lamp.lib.sim_nvWrite(APP_MODULE, 0x75, len(data), data), 0)
+        lamp.power_off()
+        flash = bytearray(lamp.flash)
+        marks = [i for i in range(SETTINGS, len(flash)) if before[i] == 0x7A and flash[i] == 0x50]
+        self.assertEqual(len(marks), 1, "the first one is marked as replaced")
+        flash[marks[0]] = 0x7A
+        lamp = Lamp(flash)
+        lamp.power_on()
+        lamp.run(2500)
+        self.check(lamp, [crc(some(41, 2)), 0, 0, 0])
+        store(lamp, 0, some(700, 3))
+        for _ in range(2):
+            lamp.cycle(2500)
+            self.check(lamp, [crc(some(700, 3)), 0, 0, 0])
+
     def test_a_power_cut_at_any_moment_of_it(self):
         flash = self.old_lamp([(0, 41, 64, 1), (2, 40, 64, 2), (2, 5, 32, 3), (3, 32, 32, 4)])
         want = [crc(some(41, 1)), 0, crc(some(40, 2)), crc(some(32, 4))]
@@ -748,6 +770,10 @@ class Reports(Case):
 
 
 class Crashing(Case):
+    def loaded(self, lamp):
+        """Did it load the show of slot 0, as a lamp does at the start?"""
+        return ask(lamp)[CUE_COUNT] != 0
+
     def test_a_lamp_that_crashes_again_and_again_starts_without_shows(self):
         """Should a show ever be the cause, the lamp still can be reached and updated."""
         lamp = ready()
@@ -758,16 +784,56 @@ class Crashing(Case):
             lamp.lib.sim_fault(1)                         # an exception: it restarts
             self.assertTrue(lamp.dead)
             lamp.reboot(300)
-            had.append(slot_crcs(lamp)[0] != 0)
+            had.append(self.loaded(lamp))
+            self.assertEqual(slot_crcs(lamp)[0], crc(some(MOST)), "it does say that it has one")
         self.assertEqual(had, [True] * 4 + [False] * 4)
         lamp.level(100)                                   # and is a lamp all the while
         lamp.run(1000)
         self.assertEqual(lamp.state.level, 100)
         lamp.run(62000)                                   # this start lasts
         lamp.reboot(500)
-        self.assertNotEqual(slot_crcs(lamp)[0], 0)
+        self.assertTrue(self.loaded(lamp))
         lamp.cycle(500)
-        self.assertNotEqual(slot_crcs(lamp)[0], 0)
+        self.assertTrue(self.loaded(lamp))
+
+    def test_the_store_works_all_the_same(self):
+        """It knows where the shows are, though it has not read them."""
+        lamp = ready()
+        for slot in range(SLOTS):
+            store(lamp, slot, some(100, slot))
+        want = [crc(some(100, slot)) for slot in range(SLOTS)]
+        lamp.expect_faults = True
+        for _ in range(5):
+            lamp.lib.sim_fault(1)
+            lamp.reboot(300)
+        self.assertFalse(self.loaded(lamp))
+        self.assertEqual(slot_crcs(lamp), want)
+        for slot, seed in ((5, 55), (6, 66), (5, 77)):
+            store(lamp, slot, some(300, seed))
+            want[slot] = crc(some(300, seed))
+        lamp.tuya(val(CUE_ERASE, 7))
+        want[7] = 0
+        self.assertEqual(slot_crcs(lamp), want)
+        lamp.tuya(val(CUE_RECALL, 1), enum(CUE_RUN, 1))    # and a show can be started like in any other
+        lamp.run(100)
+        self.assertEqual(ask(lamp)[CUE_CRC], want[1])
+        lamp.run(62000)
+        lamp.reboot(500)
+        self.assertEqual(slot_crcs(lamp), want)
+
+    def test_a_lamp_that_never_got_to_write_its_restarts_down(self):
+        """Right after a conversion there is no count of them, and the watchdog gives no reason."""
+        lamp = ready()
+        store(lamp, 0, some(9))
+        lamp.run(11000)
+        self.assertEqual(lamp.lib.nv_flashSingleItemRemove(APP_MODULE, 0x7B, 8), 0)
+        lamp.cycle(0)
+        had = []
+        for _ in range(7):
+            lamp.reboot(0)
+            had.append(self.loaded(lamp))
+            self.assertLess(lamp.now, 1000)
+        self.assertEqual(had, [True] * 3 + [False] * 4)
 
     def test_restarts_that_are_no_crashes_do_not_count(self):
         lamp = ready()
@@ -775,7 +841,7 @@ class Crashing(Case):
         for _ in range(7):
             lamp.cycle(700)
             lamp.run(3000)
-            self.assertNotEqual(slot_crcs(lamp)[0], 0)
+            self.assertTrue(self.loaded(lamp))
 
 
 class Updates(Case):

@@ -81,8 +81,9 @@ void moes_healthInit(void)
 	if(moes_nvReadExact(MOES_NV_ITEM_HEALTH, sizeof(item), &item) != NV_SUCC){
 		memset((u8 *)&item, 0, sizeof(item));
 		/* Its first start with a firmware that keeps these numbers, and the one
-		 * before had no way to say that it restarted for an update. */
-		if((reason == MOES_RESTART_SILENT) && !moes_nvHealErased()){
+		 * before had no way to say that it restarted for an update. Only the first:
+		 * a lamp that dies before it can write this item is a lamp that crashes. */
+		if((reason == MOES_RESTART_SILENT) && !unsaved && !moes_nvHealErased()){
 			reason = g_moesBootMarkPrev = MOES_RESTART_UPDATE;
 		}
 	}

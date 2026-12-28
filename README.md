@@ -320,7 +320,7 @@ of the chip's 1024 KB, did nothing. Now it holds light shows.
 * **Nothing to do when updating.** Shows, settings and groups of build 48 move over by
   themselves, and everything written for build 48 plays as before. An older build still
   goes on over the air, but it finds the slots empty.
-* Should a stored show ever crash a fixture, it starts without its shows after the
+* Should a stored show ever crash a fixture, it starts without loading any after the
   fourth crash in a row, and can be reached and updated.
 * The converter has to be the new one before the first fixture is updated. It speaks to
   older builds as before.

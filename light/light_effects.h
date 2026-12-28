@@ -143,7 +143,7 @@ void lightFx_nvLoad(void);
 
 /* After that, and once the light is on: it may take a moment. Finds the stored
  * shows and loads the one in slot 0. */
-void lightFx_showsLoad(void);
+void lightFx_showsInit(bool crashing);
 
 /* Hand the output back to the ZCL state. A running cue list carries on unless
  * abortSequence is set. */

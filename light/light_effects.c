@@ -839,6 +839,17 @@ static bool fxSlotSave(u8 slot)
 	return TRUE;
 }
 
+/* Every copy of an old item. There can be a second one, from a lamp that lost its
+ * power while it replaced a show: that one would be found at the next start. */
+static void fxOldShowForget(u8 item, u16 len)
+{
+	for(u8 n = 0; n < MODULE_IDX_NUM(NV_MODULE_APP); n++){
+		if(nv_flashSingleItemRemove(NV_MODULE_APP, item, len) != NV_SUCC){
+			break;
+		}
+	}
+}
+
 /* Builds 43 to 48 kept four shows among the settings, each an item of a count and
  * 64 or 32 entries. Whatever is there now is later than what the slot holds: this
  * build writes none. It moves to its new place once, and only then goes. */
@@ -846,10 +857,12 @@ static void fxOldShowMove(u8 slot)
 {
 	static const u8 room[2] = {64, 32};      /* the long one counted when both were there */
 	u8 item = (u8)(MOES_NV_ITEM_FX_CUE_SLOT0 + slot);
+	/* Read it behind where it goes, with room to spare: the settings library copies
+	 * a damaged item of twice the length in full before it looks at the checksum. */
+	u8 *old = fxList + 64 * MOES_FX_CUE_WIRE_LEN;
 
 	for(u8 i = 0; i < 2; i++){
 		u16 len = (u16)(1u + room[i] * MOES_FX_CUE_WIRE_LEN);
-		u8 *old = fxList + sizeof(fxList) - len;
 
 		if(nv_flashReadNew(1, NV_MODULE_APP, item, len, old) != NV_SUCC || old[0] == 0 || old[0] > room[i]){
 			continue;
@@ -860,8 +873,8 @@ static void fxOldShowMove(u8 slot)
 		if(fxListTake(g_moesFx.cueCount) && fxSlotSave(slot)){
 			/* The other one first: if the power goes in between, this one is still
 			 * the one that is found. */
-			(void)nv_flashSingleItemRemove(NV_MODULE_APP, item, (u16)(1u + room[1 - i] * MOES_FX_CUE_WIRE_LEN));
-			(void)nv_flashSingleItemRemove(NV_MODULE_APP, item, len);
+			fxOldShowForget(item, (u16)(1u + room[1 - i] * MOES_FX_CUE_WIRE_LEN));
+			fxOldShowForget(item, len);
 		}
 		return;
 	}
@@ -1135,9 +1148,16 @@ void lightFx_nvLoad(void)
 	}
 }
 
-void lightFx_showsLoad(void)
+void lightFx_showsInit(bool crashing)
 {
 	moes_showsInit(moes_nvHealErased());
+	if(crashing){
+		/* None is read, let alone loaded, until someone asks for it. */
+		for(u8 slot = 0; slot < MOES_FX_CUE_SLOTS; slot++){
+			fxSlotNote(slot, moes_showsCrc(slot));
+		}
+		return;
+	}
 	for(u8 slot = 0; slot < MOES_FX_CUE_SLOTS_48; slot++){
 		fxOldShowMove(slot);
 	}

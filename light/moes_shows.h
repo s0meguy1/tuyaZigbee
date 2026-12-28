@@ -19,7 +19,7 @@
  * to make one (tools/verify_artifact.py). MOES-DANGER #9 in DANGER_ZONES.md.
  *
  * Up to build 48 the shows were four settings items of up to 64 entries, all in
- * one 4 kB sector with the restart counter. lightFx_showsLoad() moves them over.
+ * one 4 kB sector with the restart counter. lightFx_showsInit() moves them over.
  *
  * HOW A SHOW IS REPLACED
  *
@@ -43,8 +43,13 @@ extern "C" {
 #define MOES_SHOWS_PLACE   0x2000u     /* a header and MOES_FX_CUE_MAX entries */
 #define MOES_SHOWS_PLACES  ((MOES_SHOWS_END - MOES_SHOWS_START) / MOES_SHOWS_PLACE)
 
-/* Find out what is there. `wiped`: the lamp was reset, and its shows go too. */
+/* Find out what is there. At every start, and before anything else here: a lamp that
+ * does not know where its shows lie writes over them. `wiped`: the lamp was reset, and
+ * its shows go too. */
 void moes_showsInit(bool wiped);
+
+/* The checksum a show was stored with, without a look at the show; 0 for an empty slot. */
+u32 moes_showsCrc(u8 slot);
 
 /* Read the show of a slot into `entries`, which has room for MOES_FX_CUE_MAX, and
  * its checksum. Returns how many there are, 0 for an empty slot or a damaged show. */

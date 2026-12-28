@@ -555,12 +555,11 @@ void user_init(bool isRetention)
 	gLightCtx.lightAttrsChanged = TRUE;
 
 #if MOES_TS0505B
-	/* Build 50: the stored shows, now that the light is on. Not in a lamp that has
-	 * just crashed several times in a row: should it ever be a show that brings it
-	 * down, it still can be reached, and updated. */
-	if(!moes_healthCrashing()){
-		lightFx_showsLoad();
-	}
+	/* Build 50: the stored shows, now that the light is on. A lamp that has just
+	 * crashed several times in a row only looks where they are and loads none:
+	 * should it ever be a show that brings it down, it still can be reached, and
+	 * updated. */
+	lightFx_showsInit(moes_healthCrashing());
 #endif
 
 	/* User's Task */

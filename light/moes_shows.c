@@ -117,6 +117,13 @@ void moes_showsInit(bool wiped)
 	}
 }
 
+u32 moes_showsCrc(u8 slot)
+{
+	show_t h;
+
+	return (slot < MOES_FX_CUE_SLOTS && showPlace[slot] != NOWHERE && headerRead(showPlace[slot], &h)) ? h.crc : 0;
+}
+
 /* The entries of a show, in pieces that end with a page: no interrupt is served
  * while the flash chip is read or written, and the radio needs its own. */
 static u32 piece(u32 done, u32 len)
