@@ -25,8 +25,10 @@ installed over the air, keeps the stock Tuya bootloader, and preserves the
 fixture's identity so zigbee2mqtt and Home Assistant see the same device
 afterwards.
 
-**Current release: build 50** (2026-12-27): room for big light shows, see
-[below](#build-50-long-light-shows). Everything of
+**Current release: [build 50](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b50)**
+(2026-12-28): room for big light shows, see [below](#build-50-long-light-shows). It has
+one [known issue](#known-issue-sometimes-not-heard-right-after-a-restart), a mild one,
+that a later build will fix. Everything of
 [build 48](#build-48-everything-new-since-build-44) is in it: updates over the air in
 a minute and a half, a brightness slider that works from 1 to 100 %, brighter colours,
 white strobes, draws and a dimmer for shows, a lamp that finds its own way back to the
@@ -200,15 +202,15 @@ Each release carries its images and a `SHA256SUMS`. Download and verify before
 you flash anything:
 
 ```sh
-gh release download b48 --repo s0meguy1/tuyaZigbee --pattern '*'
+gh release download b50 --repo s0meguy1/tuyaZigbee --pattern '*'
 sha256sum -c SHA256SUMS
 ```
 
-**Build 48 comes as an update only**, for a fixture that already runs this
+**Build 50 comes as an update only**, for a fixture that already runs this
 firmware. No stock fixture has been converted with it, and that first step is the
 one that can brick something. The last CONVERT image that stock fixtures here
 really took is [build 40's](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b40):
-convert with that, then update to 44 and to 48.
+convert with that, then update to 44, to 48 and to 50.
 
 Or without `gh`, grab the assets from the release page and check them the same
 way. **Verify the sha256 at both ends** — the machine you downloaded to and the
@@ -307,10 +309,11 @@ reversible — is in
 A small repair, and nothing else: shows, settings and messages are those of build 50.
 
 After about one restart in fifty a fixture did what it was told, but its answers and
-reports were lost for up to two minutes. The number that every Zigbee message carries had
-gone back a little, and the other devices ignore such messages. The vendor's library
-stores that number only if it looks at exactly the right moment. This build stores it by
-distance, and the first start after an update goes well ahead.
+reports were lost for up to two minutes (see the
+[known issue](#known-issue-sometimes-not-heard-right-after-a-restart) of build 50). The
+vendor's library stores the number on its messages only if it looks at exactly the right
+moment. This build stores it by distance, and the first start after an update goes well
+ahead.
 
 Measured on the bench, with the same forced jump before the restart: build 50 left 41 of
 144 questions unanswered, build 52 none of 48. What to look out for in the code:
@@ -335,12 +338,32 @@ of the chip's 1024 KB, did nothing. Now it holds light shows.
   themselves, and everything written for build 48 plays as before. An older build still
   goes on over the air, but it finds the slots empty.
 * Should a stored show ever crash a fixture, it starts without loading any after the
-  fourth crash in a row, and can be reached and updated.
+  fifth crash in a row, and can be reached and updated.
 * The converter has to be the new one before the first fixture is updated. It speaks to
   older builds as before.
 
 How to write such shows: [docs/light_show.md](docs/light_show.md#new-in-build-50-long-shows).
 What to look out for in the code: [DANGER_ZONES.md](DANGER_ZONES.md) #9.
+
+### Known issue: sometimes not heard right after a restart
+
+**Build 50 has it, and so has every build before it. [Build 52](#build-52-heard-right-after-a-restart) fixes it.**
+
+* **What you see:** now and then a fixture that has just restarted, after an update or
+  a power cut, does not answer. A `/get` times out, zigbee2mqtt reports a command as
+  failed, an update tool may take the fixture for lost. It happened after 2 of the 98
+  updates to builds 48 and 50 here, so about once in fifty restarts.
+* **It is less bad than it looks.** The fixture works and does what it is told. Only its
+  answers and reports get lost, on the bench for just under two minutes. Then it notices
+  that the hub does not hear it and finds another way by itself. (Builds before 47 can
+  not do that yet.)
+* **What to do:** wait two minutes and ask again. There is no need to cut its power or to
+  pair it again.
+* **Why:** every Zigbee message carries a number that may only go up, and a receiver
+  ignores a message with a lower one. The fixture keeps its number in flash, to go on
+  above it after a restart. The vendor's library stores it only when it looks at exactly
+  the right moment. When it misses that, the next start begins a little too low, and the
+  other devices ignore the fixture for a while.
 
 ### Build 48: everything new since build 44
 
