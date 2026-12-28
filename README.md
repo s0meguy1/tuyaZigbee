@@ -554,21 +554,24 @@ byte-for-byte build 43.
 
 ### Status, honestly
 
-**Build 48 is the current release** (`v1.48s3.3`, file version `0x11303003`,
-[release b48](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b48)).
+**Build 50 is the current release** (`v1.50s3.3`, file version `0x11323003`,
+[release b50](https://github.com/s0meguy1/tuyaZigbee/releases/tag/b50)).
 Build 37 introduced the light-show engine in its working form, builds 38-40
 made `transition:` fades smooth, build 43 took the fade to black and put
 stored shows on the chip, build 44 fixed a dim turn-on with a fade switching
-itself off, and build 48 is everything in the section above.
+itself off, build 48 is everything in its section above, and build 50 made room for
+long shows.
 
-* **It runs on all 49 fixtures of one house** since 2026-12-26: updated over the
-  air one after the other, first one fixture, then one room, then the rest. After
-  each update the tool compared build, settings, groups, show number and stored
-  shows with before, let the fixture check its own program, and looked at the
-  watts of its circuit where there is a meter. None was lost.
-* **On the bench** the same image went onto a fixture by wire and over the air,
-  from 44, from 45 and to a higher number, lit and dark, with a power cut in
-  between, under two light sensors.
+* **It runs on all 49 fixtures of one house** since 2026-12-27, build 48 did since the
+  day before: updated over the air one after the other, first one fixture, then the
+  rest. After each update the tool compared build, settings, groups, show number and
+  stored shows with before, and let the fixture check its own program. None was lost.
+  One did not answer right after its restart, which is the
+  [known issue](#known-issue-sometimes-not-heard-right-after-a-restart).
+* **On the bench** the same image went onto a fixture by wire and over the air, from
+  48, back to 48, and to a higher number with all sixteen slots full. The processor
+  was stopped twelve times while it was storing a show, and a show of 75 seconds over
+  two lists was measured at the LED outputs.
 * **On a PC** the firmware's own code runs as a pretend lamp
   (`tools/lamp_hosttest/`): power cuts at every single flash write, lost and late
   update blocks, a hub that is gone for a minute or for three days, and a house of
@@ -581,7 +584,7 @@ itself off, and build 48 is everything in the section above.
 Not proven:
 
 * No long soak yet. Builds 37 to 44 ran for weeks to months in the same house,
-  build 48 since the day it was released.
+  build 48 for a day, build 50 since the day before it was released.
 * The self-repair has been provoked on the bench and in the simulation. In the
   house one fixture has used its first steps so far; the restart in the dark has
   not been needed.
